@@ -24,8 +24,11 @@ notebooks/**/Results/
 notebooks/**/Data_corrected/
 notebooks/**/Data_clustered/
 notebooks/**/Data_fitted/
+notebooks/**/notebooks/
+notebooks/**/CurveCurator/
 notebooks/07_dynamics_RPCST/diapasef_inputs/
 notebooks/07_dynamics_RPCST/diapasef_runs/
+
 
 # Data file types, wherever they appear
 *.tsv
@@ -40,6 +43,9 @@ notebooks/07_dynamics_RPCST/diapasef_runs/
 *.feather
 *.mzML
 *.raw
+*.dot
+*.png
+*.svg
 
 # Generated network figures and graph exports in 07_dynamics_RPCST
 notebooks/07_dynamics_RPCST/*.dot
