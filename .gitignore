@@ -50,6 +50,7 @@ notebooks/07_dynamics_RPCST/diapasef_runs/
 *.pptx
 *.pdf
 
+
 # Generated network figures and graph exports in 07_dynamics_RPCST
 notebooks/07_dynamics_RPCST/*.dot
 notebooks/07_dynamics_RPCST/*.svg
@@ -70,6 +71,7 @@ environment_202602.yml
 Experiment/General_result/Global_report.md
 Old/top_kinase_histogram.png
 Claude_promts/claude_history.txt
+CLAUDE.md
 
 ############################
 # Python / editor / OS
