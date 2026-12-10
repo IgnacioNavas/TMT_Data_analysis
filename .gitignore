@@ -60,8 +60,9 @@ notebooks/07_dynamics_RPCST/*.png
 # Folders
 ############################
 /.claude/
-/Claude_promts/
-/Old/
+/Claude_promts
+/Old
+/Experiment
 
 ############################
 # Files
