@@ -46,6 +46,9 @@ notebooks/07_dynamics_RPCST/diapasef_runs/
 *.dot
 *.png
 *.svg
+*.json
+*.pptx
+*.pdf
 
 # Generated network figures and graph exports in 07_dynamics_RPCST
 notebooks/07_dynamics_RPCST/*.dot
