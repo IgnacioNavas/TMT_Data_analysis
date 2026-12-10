@@ -656,3 +656,224 @@ verify_contrast_definition <- function(df,
 
   invisible(worst)
 }
+
+
+# ── Cross-cell-line omnibus ───────────────────────────────────────────────────────────────
+#
+# run_limma_cell_line() answers "does this site respond at any timepoint IN THIS CELL LINE?".
+# The two functions below answer the other question: "does this site respond at any timepoint
+# in ANY cell line?", which is what you need to decide whether a site is worth comparing between
+# lines at all. They take different routes on purpose, because they fail in different ways.
+#
+#   run_limma_all_cell_lines()      one joint model over all 216 runs, group = cell line x
+#                                   timepoint, omnibus F over every cell line's stimulation
+#                                   contrasts at once. This is the literal "all cell lines at the
+#                                   same time" fit. Its weakness is missingness: limma builds the
+#                                   F from the vector of contrast t-statistics, so ONE
+#                                   non-estimable cell line x timepoint makes the whole F NA.
+#                                   With 8 cell lines that is a severe requirement.
+#
+#   add_any_cell_line_omnibus()     combines the eight per-cell-line omnibus p-values per site.
+#                                   Uses whatever cell lines were testable, so it keeps sites the
+#                                   joint fit has to drop, at the cost of being a combination
+#                                   rather than a single model.
+#
+# Report both. Where they overlap they should agree; where they do not, it is the missingness.
+
+
+run_limma_all_cell_lines <- function(df,
+                                     cell_lines,
+                                     conditions,
+                                     control = "starve",
+                                     min_residual_df = 2,
+                                     min_control_obs = 2,
+                                     normalize = "none",
+                                     label = "ANYLINE",
+                                     max_sites = Inf) {
+  # Fit one joint limma model over every cell line and return the cross-line omnibus F.
+  #
+  # The design is ~ 0 + group with group = {cell_line}_{timepoint}, so each cell line keeps its
+  # own baseline and every contrast is still taken against that cell line's own control. Only the
+  # residual variance is shared — which is the assumption this buys its power with, and the reason
+  # the per-cell-line fits are kept alongside rather than replaced.
+  #
+  # Args:
+  #   df: dataset as returned by read_dataset().
+  #   cell_lines: cell line column prefixes to include.
+  #   conditions: condition names present in the column headers.
+  #   control: control timepoint every contrast is taken against, within its own cell line.
+  #   min_residual_df: residual degrees of freedom every fitted site is required to have.
+  #   min_control_obs: runs of the control a site must be observed in, per cell line.
+  #   normalize: between-sample normalisation passed to normalize_matrix().
+  #   label: pseudo cell-line prefix for the output columns, e.g. "ANYLINE".
+  #   max_sites: cap on sites fitted, for smoke tests.
+  #
+  # Returns:
+  #   data.frame with `site` and the {label}_log2:Fpvalue/FFDR/adjustedFFDR_{condition}_omnibus
+  #   columns, plus the _ALL_omnibus variant over every condition.
+
+  cat("\n===== joint fit over", length(cell_lines), "cell lines =====\n")
+  checkpoint("joint cross-cell-line fit", reset = TRUE)
+  stopifnot(!anyDuplicated(df$site))
+
+  # --- samples, tagged by cell line ----------------------------------------------------
+  samples <- do.call(rbind, lapply(cell_lines, function(cell_line) {
+    info <- parse_abs_columns(colnames(df), cell_line, conditions)
+    if (nrow(info) == 0) return(NULL)
+    one <- deduplicate_controls(df, info, conditions)
+    one$cell_line <- cell_line
+    one$group <- paste(cell_line, one$group, sep = "@")
+    one
+  }))
+  if (is.null(samples) || nrow(samples) == 0) {
+    stop("run_limma_all_cell_lines: no runs found for the requested cell lines")
+  }
+  cat("     runs:", nrow(samples), "| groups:", length(unique(samples$group)), "\n")
+
+  # The group label already carries the condition ("EGF_2"), so the suffixes are used as they
+  # are rather than rebuilt from condition + timepoint.
+  group_suffixes <- unique(sub("^[^@]+@", "", samples$group))
+  stimulation <- setdiff(group_suffixes, c("full", "starve"))
+  samples$group <- factor(samples$group)
+
+  design <- model.matrix(~ 0 + group, data = samples)
+  colnames(design) <- make.names(colnames(design))
+  min_obs <- ncol(design) + min_residual_df
+  cat("     design:", nrow(design), "x", ncol(design), "| rank:", qr(design)$rank, "\n")
+  stopifnot(qr(design)$rank == ncol(design))
+
+  # --- which sites are testable --------------------------------------------------------
+  observed <- !is.na(as.matrix(df[, samples$column, drop = FALSE]))
+  n_obs <- rowSums(observed)
+  control_ok <- rep(TRUE, nrow(df))
+  for (cell_line in cell_lines) {
+    is_control <- samples$cell_line == cell_line &
+                  sub("^[^@]+@", "", as.character(samples$group)) == control
+    control_ok <- control_ok & (rowSums(observed[, is_control, drop = FALSE]) >= min_control_obs)
+  }
+  tested <- n_obs >= min_obs & control_ok
+  tested[is.na(tested)] <- FALSE
+  if (is.finite(max_sites) && sum(tested) > max_sites) {
+    tested[which(tested)[-seq_len(max_sites)]] <- FALSE
+  }
+  cat(sprintf("     coverage filter: n_obs >= %d and %s observed >= %d times in EVERY cell line\n",
+              min_obs, control, min_control_obs))
+  cat(sprintf("     sites tested: %d of %d\n", sum(tested), nrow(df)))
+  if (sum(tested) == 0) {
+    warning("run_limma_all_cell_lines: no site passes the coverage filter — skipped.")
+    return(NULL)
+  }
+
+  M <- as.matrix(df[tested, samples$column, drop = FALSE])
+  rownames(M) <- df$site[tested]
+  storage.mode(M) <- "double"
+  M <- normalize_matrix(M, normalize)
+  cat("     matrix:", nrow(M), "x", ncol(M), sprintf(" | %.1f%% NA",
+      100 * sum(is.na(M)) / length(M)), "\n")
+
+  fit <- stage("lmFit (joint)", muffle_warnings(lmFit(M, design), "lmFit joint"))
+  cat(sprintf("     residual df: min %d, median %.0f\n",
+              min(fit$df.residual), median(fit$df.residual)))
+
+  # --- contrasts: every cell line's stimulation timepoints vs its OWN control -----------
+  contrast_names <- character(0)
+  by_condition <- list()
+  for (condition in conditions) {
+    # Stimulation groups belonging to this condition, e.g. "EGF_2" ... "EGF_90".
+    condition_suffixes <- grep(paste0("^", condition, "_"), stimulation, value = TRUE)
+    this_condition <- character(0)
+    for (cell_line in cell_lines) {
+      control_name <- make.names(paste0("group", cell_line, "@", control))
+      if (!control_name %in% colnames(design)) next
+      for (suffix in condition_suffixes) {
+        group_name <- make.names(paste0("group", cell_line, "@", suffix))
+        if (group_name %in% colnames(design)) {
+          this_condition <- c(this_condition, sprintf("%s - %s", group_name, control_name))
+        }
+      }
+    }
+    by_condition[[condition]] <- this_condition
+    contrast_names <- c(contrast_names, this_condition)
+  }
+  by_condition[["ALL"]] <- unique(contrast_names)
+  if (length(contrast_names) == 0) {
+    stop("run_limma_all_cell_lines: no contrast could be built. Design columns look like: ",
+         paste(head(colnames(design), 4), collapse = ", "))
+  }
+  cat("     contrasts per condition:",
+      paste(sprintf("%s=%d", names(by_condition), lengths(by_condition)), collapse = ", "), "\n")
+
+  results <- data.frame(site = rownames(M), stringsAsFactors = FALSE)
+  for (name in names(by_condition)) {
+    contrast_matrix <- makeContrasts(contrasts = by_condition[[name]], levels = design)
+    f_fit <- stage(sprintf("joint omnibus F: %s (%d contrasts)", name, length(by_condition[[name]])),
+                   muffle_warnings(eBayes(contrasts.fit(fit, contrast_matrix),
+                                          trend = TRUE, robust = TRUE),
+                                   paste("joint F", name)))
+    results <- add_test_columns(results,
+                                f_fit$F.p.value,
+                                list(pvalue      = paste0(label, "_log2:Fpvalue_", name, "_omnibus"),
+                                     fdr         = paste0(label, "_log2:FFDR_", name, "_omnibus"),
+                                     adjustedfdr = paste0(label, "_log2:adjustedFFDR_", name, "_omnibus")))
+    fdr_column <- paste0(label, "_log2:FFDR_", name, "_omnibus")
+    cat(sprintf("     %-6s  %5d significant / %5d with an F / %d fitted\n", name,
+                sum(results[[fdr_column]] < 0.05, na.rm = TRUE),
+                sum(!is.na(results[[fdr_column]])), nrow(results)))
+  }
+  checkpoint(sprintf("joint fit: %d sites x %d columns", nrow(results), ncol(results)))
+  results
+}
+
+
+add_any_cell_line_omnibus <- function(merged,
+                                      cell_lines,
+                                      conditions,
+                                      label = "ANYLINEC") {
+  # Combine the per-cell-line omnibus p-values into one "responds in at least one line" test.
+  #
+  # Uses the Sidak correction on the smallest p-value across the cell lines a site was testable
+  # in: p_combined = 1 - (1 - min p)^k, with k the number of non-NA p-values for that site. The
+  # correction is per site and uses that site's own k, so a site testable in two lines is not
+  # penalised as if it had been tested in eight. BH across sites then gives the FDR.
+  #
+  # The gain over the joint fit is coverage — a site measured in three cell lines still gets a
+  # value here, while the joint omnibus F requires every cell line x timepoint to be estimable.
+  # The cost is that this is a combination of tests rather than a single model, and Sidak assumes
+  # the per-line p-values are independent. They come from disjoint sets of runs, so that is
+  # closer to true here than it usually is, but it is still an assumption.
+  #
+  # Args:
+  #   merged: the merged per-cell-line results, carrying {cell_line}_log2:Fpvalue_*_omnibus.
+  #   cell_lines: cell line prefixes to combine over.
+  #   conditions: condition names; "ALL" is handled automatically when present.
+  #   label: pseudo cell-line prefix for the output columns.
+  #
+  # Returns:
+  #   `merged` with {label}_log2:Fpvalue/FFDR/adjustedFFDR_{name}_omnibus columns appended, plus
+  #   {label}_n_cell_lines_tested_{name} recording how many lines each site was testable in.
+
+  for (name in unique(c(conditions, "ALL"))) {
+    p_columns <- paste0(cell_lines, "_log2:Fpvalue_", name, "_omnibus")
+    p_columns <- p_columns[p_columns %in% colnames(merged)]
+    if (length(p_columns) == 0) next
+
+    p_matrix <- as.matrix(merged[, p_columns, drop = FALSE])
+    storage.mode(p_matrix) <- "double"
+    k <- rowSums(!is.na(p_matrix))
+    min_p <- suppressWarnings(apply(p_matrix, 1, min, na.rm = TRUE))
+    min_p[!is.finite(min_p)] <- NA_real_
+    combined <- 1 - (1 - min_p)^k
+    combined[k == 0] <- NA_real_
+
+    merged[[paste0(label, "_n_cell_lines_tested_", name)]] <- k
+    merged <- add_test_columns(merged,
+                               combined,
+                               list(pvalue      = paste0(label, "_log2:Fpvalue_", name, "_omnibus"),
+                                    fdr         = paste0(label, "_log2:FFDR_", name, "_omnibus"),
+                                    adjustedfdr = paste0(label, "_log2:adjustedFFDR_", name, "_omnibus")))
+    cat(sprintf("  combined '%s': %d sites with a value (median %d cell lines), %d at FDR < 0.05\n",
+                name, sum(!is.na(combined)), median(k[k > 0]),
+                sum(merged[[paste0(label, "_log2:FFDR_", name, "_omnibus")]] < 0.05, na.rm = TRUE)))
+  }
+  merged
+}

@@ -1083,6 +1083,270 @@ def clusters_plot_linear_mutants(
         plt.close(fig)
 
 
+def _resolve_centroids(centroids,
+                       centroid_labels=None,):
+    """
+    Turn a clustering result (or a bare centroid array) into {cluster label: 1-D centroid}.
+
+    Accepts the three forms the clustering code in this project produces:
+      - an AdaptiveClusteringResult (src/adaptive_clustering.py): `.centroids` is
+        (k, n_features), rows in sorted-label order (labels can have gaps after merging);
+      - a fitted tslearn TimeSeriesKMeans (tslearn_clustering_KMeans): `.cluster_centers_`
+        is (k, sz, d), rows are labels 0..k-1;
+      - a plain ndarray, (k, n_features) or (k, sz, d).
+
+    Args:
+        centroids: one of the three forms above.
+        centroid_labels: optional explicit label of each centroid row; overrides the
+            labels inferred from the object.
+
+    Returns:
+        dict {cluster label: 1-D np.ndarray}, one centroid time series per cluster.
+
+    Raises:
+        ValueError: if the centroids are multi-dimensional (more than one cell line x
+            condition was clustered jointly) — they cannot be drawn as one curve — or if
+            the number of labels does not match the number of centroid rows.
+    """
+    if hasattr(centroids, "cluster_centers_",):                   # tslearn TimeSeriesKMeans
+        arr = np.asarray(centroids.cluster_centers_, dtype=float,)
+        labels = np.arange(arr.shape[0],)
+    elif hasattr(centroids, "centroids",) and hasattr(centroids, "labels",):   # AdaptiveClusteringResult
+        arr = np.asarray(centroids.centroids, dtype=float,)
+        labels = np.array(sorted(np.unique(centroids.labels,)),)
+    else:
+        arr = np.asarray(centroids, dtype=float,)
+        labels = np.arange(arr.shape[0],)
+
+    if arr.ndim == 3:
+        if min(arr.shape[1], arr.shape[2]) != 1:
+            raise ValueError(f"centroids have shape {arr.shape}: more than one dimension "
+                             "(several cell lines / conditions clustered jointly) cannot be "
+                             "drawn as one curve. Pass the slice of the dimension to plot.")
+        arr = arr.reshape(arr.shape[0], -1,)
+    if centroid_labels is not None:
+        labels = np.asarray(centroid_labels,)
+    if len(labels,) != arr.shape[0]:
+        raise ValueError(f"{len(labels)} centroid labels for {arr.shape[0]} centroid rows")
+    return {lab.item() if hasattr(lab, "item",) else lab: arr[i] for i, lab in enumerate(labels,)}
+
+
+def clusters_plot_linear_mutants_centroids(df,
+                                           centroids,
+                                           cluster_column="",
+                                           data_type="",
+                                           cell_lines=None,
+                                           conditions=None,
+                                           colors=None,
+                                           centroid_labels=None,
+                                           centroid_cell_line="WT",
+                                           centroid_timepoints=None,
+                                           centroid_data_type=None,
+                                           centroid_on_all_panels=False,
+                                           centroid_color="crimson",
+                                           centroid_lw=2.0,
+                                           centroid_ls="--",
+                                           cluster_name="",
+                                           saving_path="",
+                                           saving_info="",
+                                           save_pdf=False,
+                                           save_png=False,
+                                           plot_close=False,
+                                           fit_y_lims=False,
+                                           grey_alpha=0.08,
+                                           grey_lw=0.8,
+                                           mean_lw=2.6,):
+    """
+    Like clusters_plot_linear_mutants (panel_by="cell_line"), plus the clustering centroid.
+
+    Grid of n_clusters x n_cell_lines. Each panel shows the member profiles of one cluster
+    (grey), their mean (coloured, per cell line) and — in the `centroid_cell_line` panel
+    (WT, the line the clustering algorithm ran on) — the centroid of that cluster as the
+    algorithm computed it (dashed). With `centroid_on_all_panels=True` the WT centroid is
+    drawn in every cell line's panel, so each mutant mean can be compared with it directly.
+
+    Mean vs centroid: for classic KMeans the centroid IS the mean of the WT members at
+    convergence, so the two curves coincide in the WT panel. For the adaptive clustering they
+    can differ slightly (the final partition is not re-optimised after merging), and they
+    always differ if the plotted `data_type` is not the one the clustering ran on.
+
+    Args:
+        df: clustered DataFrame (project column naming).
+        centroids: AdaptiveClusteringResult, fitted tslearn TimeSeriesKMeans, or an ndarray
+            of shape (k, n_timepoints) / (k, sz, d) — see `_resolve_centroids`.
+        cluster_column: column holding the cluster labels used to group the sites
+            (normally the WT label column; a `cluster_on_{mutant}` column also works).
+        data_type: data type plotted for the member profiles and means, e.g. "log2:FC".
+        cell_lines: cell-line prefixes, one panel column each, e.g. ["WT", "EGFRT693A"].
+        conditions: condition tokens, e.g. ["_EGF_"]. One condition per call.
+        colors: dict cell line -> colour of its mean curve.
+        centroid_labels: optional explicit cluster label of each centroid row.
+        centroid_cell_line: panel in which the centroid is drawn (default "WT").
+        centroid_timepoints: timepoint labels of the centroid values, e.g.
+            ["starve", "2", ..., "90"]. None -> inferred: the plotted timepoints if the
+            lengths match, else the plotted timepoints without "full" (the clustering is
+            normally run with exclude_full=True).
+        centroid_data_type: data type the clustering ran on. If given and different from
+            `data_type`, a warning is printed — the centroid is then on another scale.
+        centroid_on_all_panels: draw the WT centroid in every panel, not only in WT's.
+        centroid_color / centroid_lw / centroid_ls: appearance of the centroid curve.
+        cluster_name: string used in the title and the saved file name.
+        saving_path: directory for output files.
+        saving_info: extra string appended to saved file names.
+        save_pdf / save_png: whether to save output files.
+        plot_close: if True, close the figure at the end.
+        fit_y_lims: False -> shared limits per cluster row (members + centroid);
+                    [min, max] -> fixed limits; True -> per-panel limits.
+        grey_alpha / grey_lw: appearance of individual site lines.
+        mean_lw: line width of the mean curves.
+
+    Returns:
+        (fig, axes): the matplotlib Figure and the (n_clusters, n_cell_lines) Axes array.
+
+    Raises:
+        ValueError: if the centroid length cannot be matched to the plotted timepoints.
+    """
+    if cell_lines is None:
+        cell_lines = []
+    if conditions is None:
+        conditions = []
+    if colors is None:
+        colors = {}
+    if save_pdf or save_png:
+        os.makedirs(saving_path, exist_ok=True,)
+    if centroid_data_type is not None and centroid_data_type != data_type:
+        print(f"WARNING: clustering ran on {centroid_data_type!r} but {data_type!r} is plotted — "
+              "the centroid curve is on a different scale from the member profiles.")
+
+    centroid_map = _resolve_centroids(centroids,
+                                      centroid_labels=centroid_labels,)
+
+    clusters = [c for c in pd.unique(df[cluster_column].dropna(),) if c != 999]
+    sorted_clusters = sorted(clusters, key=lambda x: int(x) if not isinstance(x, str) else int(x.split()[1]),)
+    n_cluster = len(sorted_clusters,)
+
+    time_points = ColumnSpec.timepoints_from(df,
+                                             cell_line=cell_lines,
+                                             data_type=data_type,
+                                             condition=conditions,)
+    tp_str = [str(t) for t in time_points]
+
+    # x positions of the centroid values on the plotted time axis
+    n_cent = len(next(iter(centroid_map.values(),)),)
+    if centroid_timepoints is None:
+        if n_cent == len(tp_str,):
+            centroid_timepoints = tp_str
+        elif n_cent == len([t for t in tp_str if t != "full"]):
+            centroid_timepoints = [t for t in tp_str if t != "full"]
+        else:
+            raise ValueError(f"centroids have {n_cent} values but the plot has timepoints {tp_str}; "
+                             "pass centroid_timepoints explicitly")
+    missing_tp = [t for t in centroid_timepoints if str(t) not in tp_str]
+    if missing_tp or len(centroid_timepoints,) != n_cent:
+        raise ValueError(f"centroid_timepoints {centroid_timepoints} do not match the {n_cent} centroid "
+                         f"values or the plotted timepoints {tp_str}")
+    centroid_x = [tp_str.index(str(t),) for t in centroid_timepoints]
+
+    all_cols = ColumnSpec.select(df,
+                                 cell_lines=cell_lines,
+                                 data_type=data_type,
+                                 conditions=conditions,)
+
+    fig, axes = plt.subplots(nrows=n_cluster,
+                             ncols=len(cell_lines,),
+                             figsize=(6 * len(cell_lines,), max(3.2 * n_cluster, 6,)),
+                             squeeze=False,)
+
+    for r, cluster in enumerate(sorted_clusters,):
+        sub_df = df.loc[df[cluster_column] == cluster]
+        centroid = centroid_map.get(cluster.item() if hasattr(cluster, "item",) else cluster,)
+        if centroid is None:
+            print(f"cluster {cluster}: no centroid found — drawn without it")
+
+        # shared y-limits for this cluster row, centroid included
+        if isinstance(fit_y_lims, list,):
+            y_lim_min, y_lim_max = fit_y_lims[0], fit_y_lims[1]
+        elif fit_y_lims is False:
+            vals = sub_df[all_cols].to_numpy(dtype=float,).ravel() if all_cols else np.array([],)
+            if centroid is not None:
+                vals = np.concatenate([vals, centroid],)
+            vals = vals[np.isfinite(vals,)]
+            if vals.size:
+                y_lim_max = vals.max() * 1.02 if vals.max() > 0 else vals.max() * 0.98
+                raw_min = vals.min()
+                y_lim_min = raw_min + raw_min * 0.1 if raw_min < 0 else raw_min * 0.97
+            else:
+                y_lim_min, y_lim_max = None, None
+        else:
+            y_lim_min, y_lim_max = None, None
+
+        for c, cl in enumerate(cell_lines,):
+            ax = axes[r, c]
+            panel_cols = ColumnSpec.select(df,
+                                           cell_lines=[cl],
+                                           data_type=data_type,
+                                           conditions=conditions,)
+            if not panel_cols:
+                ax.set_visible(False,)
+                continue
+
+            mat = sub_df[panel_cols].to_numpy(dtype=float,)
+            for i in range(mat.shape[0],):
+                ax.plot(time_points, mat[i, :], color="grey", alpha=grey_alpha, linewidth=grey_lw,)
+            ax.plot(time_points, np.nanmean(mat, axis=0,), color=colors.get(cl, "steelblue",), linewidth=mean_lw,)
+
+            if centroid is not None and (centroid_on_all_panels or cl == centroid_cell_line):
+                ax.plot(centroid_x, centroid,
+                        color=centroid_color,
+                        linewidth=centroid_lw,
+                        linestyle=centroid_ls,
+                        marker="o",
+                        markersize=3,
+                        zorder=5,)
+
+            ax.axhline(0, color="grey", linestyle="--", linewidth=1,)
+            ax.grid(True, alpha=0.3,)
+            if fit_y_lims is True:
+                flat = mat[np.isfinite(mat,)]
+                if centroid is not None:
+                    flat = np.concatenate([flat, centroid],)
+                if flat.size:
+                    rmin, rmax = flat.min(), flat.max()
+                    ax.set_ylim(rmin + rmin * 0.1 if rmin < 0 else rmin * 0.97, rmax * 1.02,)
+            elif y_lim_min is not None:
+                ax.set_ylim(y_lim_min, y_lim_max,)
+
+            ax.set_xlim(-1, len(time_points,),)
+            ax.set_xticks(range(len(time_points,)),)
+            ax.set_xticklabels(tp_str,)
+            if r == n_cluster - 1:
+                ax.set_xlabel("Time (min)",)
+            ax.set_ylabel(data_type if c == 0 else "",)
+            ax.set_title(f"Cluster {cluster} | {cl} (n={sub_df.shape[0]} sites)",)
+
+    centroid_where = "all panels" if centroid_on_all_panels else centroid_cell_line
+    handles = ([plt.Line2D([0], [0], color=colors.get(cl, "steelblue",), lw=mean_lw, label=f"{cl} mean",)
+                for cl in cell_lines]
+               + [plt.Line2D([0], [0], color=centroid_color, lw=centroid_lw, ls=centroid_ls, marker="o",
+                             markersize=3, label=f"clustering centroid ({centroid_where})",),
+                  plt.Line2D([0], [0], color="grey", lw=grey_lw, alpha=0.4, label="Individual sites",)])
+    fig.legend(handles=handles, loc="upper right", ncol=1,)
+    fig.suptitle(f"{cluster_column} {cluster_name} {date.today()}", weight="bold",)
+    fig.tight_layout(rect=[0, 0, 0.88, 0.97],)
+
+    if save_pdf:
+        plt.savefig(f"{saving_path}/{cluster_name}{saving_info}_centroids.pdf", bbox_inches="tight",)
+        print(f"{cluster_name}{saving_info}_centroids Plot saved as PDF")
+    if save_png:
+        plt.savefig(f"{saving_path}/{cluster_name}{saving_info}_centroids.png", bbox_inches="tight", dpi=300,)
+        print(f"{cluster_name}{saving_info}_centroids Plot saved as PNG")
+    if not save_pdf and not save_png:
+        print(f"{cluster_name}{saving_info}_centroids Plot not saved")
+    if plot_close:
+        plt.close(fig,)
+    return fig, axes
+
+
 def plot_cluster_scores(
     scores,
     cond_order=("EGF", "INS", "EGFnINS"),
@@ -3462,3 +3726,323 @@ def plot_fc_step_heatmap(df,
     for matrix in matrices.values():
         matrix.index = row_labels.values
     return fig, matrices
+
+
+#---------------------
+# Fuzzy c-means QC plots (2026-10-14) — notebooks/03_clustering/Fuzzy_cmeans_clustering.ipynb
+#---------------------
+
+def plot_fuzzy_kscan(scan,
+                     figsize=(15, 7.5),):
+    """
+    Six panels of the fuzzy c-means k-scan, each index next to its structureless null.
+
+    Args:
+        scan: DataFrame from src.clustering.fcm_kscan (index = number of clusters).
+        figsize: Figure size.
+
+    Returns:
+        (fig, axes).
+    """
+    panels = [("normalised_pc", "Normalised partition coefficient (high = crisp)"),
+              ("normalised_entropy", "Normalised partition entropy (low = crisp)"),
+              ("xie_beni", "Xie-Beni index (low = compact & separated)"),
+              ("fuzzy_silhouette", "Fuzzy silhouette (high)"),
+              ("silhouette", "Silhouette of argmax labels (high)"),
+              ("stability_ari", "Seed stability, mean pairwise ARI (high)")]
+    fig, axes = plt.subplots(2, 3, figsize=figsize)
+    ks = scan.index.values
+    for ax, (column, title) in zip(axes.flat, panels):
+        ax.plot(ks, scan[column], marker="o", color="#2a78d6", linewidth=2, label="data")
+        if f"null_{column}" in scan.columns:
+            ax.plot(ks, scan[f"null_{column}"], marker="o", color="#8a8880", linewidth=1.5,
+                    linestyle="--", label="Gaussian null")
+        ax.set_title(title, fontsize=10, loc="left")
+        ax.set_xlabel("number of clusters")
+        ax.set_xticks(ks)
+        ax.grid(alpha=0.3)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    axes.flat[0].legend(frameon=False)
+    fig.tight_layout()
+    return fig, axes
+
+
+def plot_fuzzy_kscan_excess(excess,
+                            figsize=(8, 4.5),):
+    """
+    Excess of each validity index over its structureless null, against k. The supported k are
+    those clearly above 0; a curve hugging 0 means the clusters at that k are cuts of a continuum.
+
+    Args:
+        excess: DataFrame from src.clustering.fcm_kscan_excess.
+        figsize: Figure size.
+
+    Returns:
+        (fig, ax).
+    """
+    fig, ax = plt.subplots(figsize=figsize)
+    palette = ["#2a78d6", "#eb6834", "#1baf7a", "#52514e"]
+    for color, column in zip(palette, excess.columns):
+        ax.plot(excess.index, excess[column], marker="o", linewidth=2, color=color,
+                label=column.replace("_excess", ""))
+    ax.axhline(0, color="#8a8880", linestyle="--", linewidth=1)
+    ax.set_xticks(excess.index)
+    ax.set_xlabel("number of clusters")
+    ax.set_ylabel("data − Gaussian null")
+    ax.set_title("Excess over the structureless null (> 0 = real structure)", loc="left", fontsize=10)
+    ax.grid(alpha=0.3)
+    ax.legend(frameon=False, fontsize=8)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_fuzzy_membership_qc(membership,
+                             core_threshold=0.5,
+                             figsize=(16, 4.5),):
+    """
+    How confidently sites belong to their cluster: max-membership histogram, max membership per
+    cluster, and cluster sizes split into core (max u >= threshold) and non-core sites.
+
+    Args:
+        membership: n_sites x n_clusters membership matrix.
+        core_threshold: Max membership at or above which a site is 'core'.
+        figsize: Figure size.
+
+    Returns:
+        (fig, axes).
+    """
+    membership = np.asarray(membership)
+    n, k = membership.shape
+    labels = membership.argmax(axis=1)
+    max_u = membership.max(axis=1)
+    fig, axes = plt.subplots(1, 3, figsize=figsize)
+
+    axes[0].hist(max_u, bins=40, color="#2a78d6", edgecolor="white")
+    axes[0].axvline(1 / k, color="#8a8880", linestyle="--", label=f"1/c = {1 / k:.2f} (no information)")
+    axes[0].axvline(core_threshold, color="#eb6834", label=f"core threshold {core_threshold}")
+    axes[0].set_title("Largest membership per site", loc="left", fontsize=10)
+    axes[0].set_xlabel("max membership")
+    axes[0].set_ylabel("sites")
+    axes[0].legend(frameon=False, fontsize=8)
+
+    axes[1].boxplot([max_u[labels == c] for c in range(k)], labels=[str(c + 1) for c in range(k)],
+                    showfliers=False, patch_artist=True,
+                    boxprops=dict(facecolor="#cde2fb", edgecolor="#256abf"),
+                    medianprops=dict(color="#0d366b"))
+    axes[1].axhline(core_threshold, color="#eb6834", linewidth=1)
+    axes[1].set_title("Max membership by cluster", loc="left", fontsize=10)
+    axes[1].set_xlabel("cluster")
+
+    core = np.array([((labels == c) & (max_u >= core_threshold)).sum() for c in range(k)])
+    total = np.bincount(labels, minlength=k)
+    x = np.arange(k)
+    axes[2].bar(x, core, color="#2a78d6", label="core")
+    axes[2].bar(x, total - core, bottom=core, color="#cde2fb", label="non-core")
+    for i in range(k):
+        axes[2].text(i, total[i], f"{core[i] / max(total[i], 1):.0%}", ha="center", va="bottom", fontsize=8)
+    axes[2].set_xticks(x, [str(c + 1) for c in range(k)])
+    axes[2].set_title("Cluster size (label = % core)", loc="left", fontsize=10)
+    axes[2].set_xlabel("cluster")
+    axes[2].legend(frameon=False, fontsize=8)
+    for ax in axes:
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    fig.tight_layout()
+    return fig, axes
+
+
+def plot_fuzzy_membership_heatmap(membership,
+                                  figsize=(8, 7),):
+    """
+    Sites x clusters membership heatmap, sites sorted by assigned cluster and then by membership.
+    A clean partition is a block diagonal; horizontal smears are sites shared between clusters.
+
+    Args:
+        membership: n_sites x n_clusters membership matrix.
+        figsize: Figure size.
+
+    Returns:
+        (fig, ax).
+    """
+    membership = np.asarray(membership)
+    labels = membership.argmax(axis=1)
+    order = np.lexsort((-membership.max(axis=1), labels))
+    fig, ax = plt.subplots(figsize=figsize)
+    image = ax.imshow(membership[order], aspect="auto", cmap="Blues", vmin=0, vmax=1, interpolation="nearest")
+    ax.set_xticks(range(membership.shape[1]), [str(c + 1) for c in range(membership.shape[1])])
+    ax.set_xlabel("cluster")
+    ax.set_ylabel("sites (sorted by cluster, then membership)")
+    ax.set_yticks([])
+    ax.set_title("Membership matrix", loc="left", fontsize=10)
+    fig.colorbar(image, ax=ax, label="membership")
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_fuzzy_pca(X,
+                   membership,
+                   centers,
+                   figsize=(8, 6.5),
+                   random_state=0,):
+    """
+    PCA of the clustered profiles: colour = assigned cluster, opacity = max membership, cluster
+    numbers printed at the projected centres. Ambiguous sites (faint) sit between clusters.
+
+    Args:
+        X: Data matrix the clustering used.
+        membership: n_sites x n_clusters membership matrix.
+        centers: n_clusters x n_features centres.
+        figsize: Figure size.
+        random_state: Unused; kept for a uniform signature.
+
+    Returns:
+        (fig, ax).
+    """
+    from sklearn.decomposition import PCA
+
+    membership = np.asarray(membership)
+    pca = PCA(n_components=2).fit(X)
+    points = pca.transform(X)
+    centre_points = pca.transform(centers)
+    labels = membership.argmax(axis=1)
+    max_u = membership.max(axis=1)
+    cmap = plt.get_cmap("tab20")
+    fig, ax = plt.subplots(figsize=figsize)
+    colors = np.array([cmap(l % 20) for l in labels])
+    colors[:, 3] = np.clip(max_u, 0.05, 1.0) * 0.8
+    ax.scatter(points[:, 0], points[:, 1], c=colors, s=6, linewidths=0)
+    for c, (x, y) in enumerate(centre_points):
+        ax.text(x, y, str(c + 1), ha="center", va="center", fontsize=10, weight="bold",
+                bbox=dict(boxstyle="circle,pad=0.25", facecolor="white", edgecolor=cmap(c % 20)))
+    ax.set_xlabel(f"PC1 ({pca.explained_variance_ratio_[0]:.0%})")
+    ax.set_ylabel(f"PC2 ({pca.explained_variance_ratio_[1]:.0%})")
+    ax.set_title("PCA: colour = cluster, opacity = max membership", loc="left", fontsize=10)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_centroid_distances(centers,
+                            figsize=(6.5, 5.5),):
+    """
+    Euclidean distance between cluster centres. Small off-diagonal values = clusters that are
+    candidates for merging.
+
+    Args:
+        centers: n_clusters x n_features centres.
+        figsize: Figure size.
+
+    Returns:
+        (fig, ax).
+    """
+    from scipy.spatial.distance import cdist
+
+    dist = cdist(centers, centers)
+    k = len(centers)
+    fig, ax = plt.subplots(figsize=figsize)
+    image = ax.imshow(dist, cmap="Blues_r")
+    for i in range(k):
+        for j in range(k):
+            if i != j:
+                ax.text(j, i, f"{dist[i, j]:.1f}", ha="center", va="center", fontsize=7)
+    ax.set_xticks(range(k), [str(c + 1) for c in range(k)])
+    ax.set_yticks(range(k), [str(c + 1) for c in range(k)])
+    ax.set_title("Distance between cluster centres", loc="left", fontsize=10)
+    fig.colorbar(image, ax=ax, label="Euclidean distance")
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_protein_abundance(df,
+                           proteins,
+                           cell_lines,
+                           condition="_EGF_",
+                           data_type="log2:abs",
+                           key="protein_name",
+                           relative_to="starve",
+                           ncols=3,
+                           panel_size=(4.2, 3.2),
+                           color_palette=None,
+                           ):
+    """
+    Plot the abundance of whole proteins over the time course, one panel per protein.
+
+    Made for protein-level tables (one row per protein, no 'site' / 'protein_Id' columns), where
+    plot_protein_profile does not apply. Every run is a dot; the line joins the mean of the
+    detected replicates of each cell line. Missing values are left out, never filled, and the
+    number of detected runs is written in the panel title (in a proteome, a protein detected
+    only at one timepoint is often missing-not-at-random).
+
+    Args:
+        df: protein-level DataFrame following the project naming convention.
+        proteins: protein names to plot, e.g. ["EGFR", "EGR1"].
+        cell_lines: cell lines to draw, one colour each.
+        condition: condition token with underscores, e.g. "_EGF_".
+        data_type: per-run data type, "log2:abs" (default).
+        key: column holding the protein names.
+        relative_to: timepoint subtracted per cell line (its replicate mean), e.g. "starve", so
+            lines with different basal levels can be compared; None plots the values as they are.
+        ncols: panels per row.
+        panel_size: (width, height) of one panel in inches.
+        color_palette: dict cell line -> colour, e.g. the project palette {"WT": "black",
+            "EGFRT693A": "orange", ...}; None uses the tab10 colours. Cell lines missing from the
+            dict fall back to tab10. (Added 2026-11-23.)
+
+    Returns:
+        matplotlib Figure.
+
+    """
+    present = [p for p in proteins if p in set(df[key].astype(str))]
+    absent = [p for p in proteins if p not in present]
+    if absent:
+        print(f"plot_protein_abundance: not in the table: {absent}")
+    nrows = int(np.ceil(len(present) / ncols)) if present else 1
+    fig, axes = plt.subplots(nrows,
+                             ncols,
+                             figsize=(panel_size[0] * ncols, panel_size[1] * nrows),
+                             squeeze=False,)
+    colours = dict(zip(cell_lines, plt.cm.tab10(np.linspace(0, 1, 10))[:len(cell_lines)]))
+    if color_palette:
+        colours.update({line: colour for line, colour in color_palette.items() if line in colours})
+    for ax, protein in zip(axes.ravel(), present):
+        row = df.loc[df[key].astype(str) == protein].iloc[0]
+        n_detected, n_runs = 0, 0
+        for cell_line in cell_lines:
+            cols = [c for c in ColumnSpec.select(df,
+                                                 cell_lines=[cell_line],
+                                                 data_type=data_type,
+                                                 conditions=[condition],)
+                    if re.search(r"_r\d+$", c)]
+            if not cols:
+                continue
+            timepoints = _sort_timepoints_numeric({c.split("_")[-2] for c in cols})
+            by_tp = {tp: pd.to_numeric(row[[c for c in cols if c.split("_")[-2] == tp]], errors="coerce").dropna()
+                     for tp in timepoints}
+            n_detected += sum(len(v) for v in by_tp.values())
+            n_runs += len(cols)
+            shift = 0.0
+            if relative_to is not None:
+                base = by_tp.get(relative_to, pd.Series(dtype=float))
+                if base.empty:
+                    continue
+                shift = float(base.mean())
+            x = np.arange(len(timepoints))
+            for i, tp in enumerate(timepoints):
+                ax.scatter(np.full(len(by_tp[tp]), i), by_tp[tp] - shift, s=10, color=colours[cell_line], alpha=0.6,)
+            means = [by_tp[tp].mean() - shift if len(by_tp[tp]) else np.nan for tp in timepoints]
+            ax.plot(x, means, color=colours[cell_line], lw=1.3, label=cell_line,)
+            ax.set_xticks(x, timepoints)
+        if relative_to is not None:
+            ax.axhline(0, color="black", lw=0.6, ls="--",)
+        ax.set_title(f"{protein}  ({n_detected}/{n_runs} runs)", fontsize=10)
+        ax.set_ylabel(f"{data_type} - {relative_to}" if relative_to else data_type, fontsize=8)
+    for ax in axes.ravel()[len(present):]:
+        ax.axis("off")
+    handles = [plt.Line2D([], [], color=colours[c], lw=1.5, label=c) for c in cell_lines]
+    fig.legend(handles=handles, loc="center left", bbox_to_anchor=(1.0, 0.5), frameon=False,)
+    fig.tight_layout()
+    return fig

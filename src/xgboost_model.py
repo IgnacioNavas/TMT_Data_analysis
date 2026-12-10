@@ -699,3 +699,309 @@ def plot_shap_per_class(shap_values,
                       max_display=max_display,
                       show=False,)
     plt.title(f"SHAP — cluster {label}",)
+
+
+# ---------------------------------------------------------------------------
+# 7. diaPASEF adapter (hme1_diaPASEF)
+# ---------------------------------------------------------------------------
+# The modelling half of this module (sections 3-6) is dataset-agnostic and is
+# reused unchanged. Only the two FEATURE BUILDERS need adapting, because the
+# FragPipe DIA output carries a different metadata vocabulary than the TMT
+# output:
+#
+#   TMT column          diaPASEF equivalent      note
+#   ------------------  -----------------------  --------------------------------
+#   MaxPepProb          Probability              peptide identification confidence
+#   nrPeptides          Precursor Count          evidence depth for this peptide
+#   NumPhos             Multiplicity             number of phospho groups
+#   LocalizedNumPhos    Best Localization        a SCORE in [0,1], not a count
+#   protein_length      (absent)                 recovered from the UniProt lookup
+#   nr_tryptic_peptides (absent)                 no equivalent
+#   n:reps              (absent)                 diaPASEF has no n:reps column
+#   PhosSites           (absent)                 rebuilt from `peptide_index`
+#   predicted_kinase_*  (absent)                 never run on diaPASEF — computed
+#                                                here by add_diapasef_kinase_predictions
+#
+# Family B (temporal) needs no new code at all: build_temporal_features already
+# takes `cell_line` and `conditions`, and diaPASEF is EGF-only, so the three
+# synergy features simply do not get built.
+DIAPASEF_CELL_LINES = ("WT",
+                       "EGFRT693A",
+                       "BRAFS151A1",
+                       "SOS1S1178A",
+                       "SHOC2T71A",
+                       "BRAFS151A2",
+                       "GAB1Y259A",
+                       "RPS6KA3S375A",)
+
+# Metadata columns read out of the phPlus table. Everything here is a per-site
+# annotation, never a data column, so the merge is one row per `peptide_index`.
+DIAPASEF_METADATA_COLS = ["peptide_index",
+                          "protein_name",
+                          "protein_Id",
+                          "peptide_seq",
+                          "SequenceWindow",
+                          "Start",
+                          "End",
+                          "Peptide Length",
+                          "Probability",
+                          "Multiplicity",
+                          "Precursor Count",
+                          "Best Localization",
+                          "functional_score",
+                          "ERK_motif",
+                          "ON_FUNCTION",
+                          "ON_PROCESS",
+                          "ON_PROT_INTERACT",]
+
+# The diaPASEF replacement for BIO_NUMERIC_COLS. Same idea (numeric metadata fed
+# straight through, NaN kept as signal), different names.
+DIAPASEF_BIO_NUMERIC_COLS = ["functional_score",
+                             "Probability",
+                             "Best Localization",
+                             "Precursor Count",
+                             "Multiplicity",
+                             "Peptide Length",
+                             "protein_length",
+                             "predicted_kinase_1_prob",
+                             "predicted_kinase_2_prob",
+                             "predicted_kinase_3_prob",
+                             "predicted_kinase_4_prob",
+                             "predicted_kinase_5_prob",]
+
+
+def load_diapasef_site_metadata(metadata_path,
+                                columns=DIAPASEF_METADATA_COLS,):
+    """
+    Read the per-site metadata block out of a full diaPASEF table.
+
+    The diaPASEF tables are ~0.9 GB because of ~1500 data columns; this reads only
+    the ~17 annotation columns with `usecols`, which takes a few seconds. Use the
+    phPlus table, since only that one carries the PhosphoSitePlus annotations
+    (functional_score, ERK_motif, ON_*).
+
+    Args:
+        metadata_path: path to a diaPASEF table carrying the metadata columns
+            (normally ..._batchCorrected_transformed_limma_phPlus.tsv).
+        columns: metadata columns to read; any name absent from the file is skipped
+            rather than raising, so a non-phPlus table also works (with fewer features).
+
+    Returns:
+        DataFrame with one row per `peptide_index` and the requested columns.
+
+    Raises:
+        ValueError: if `peptide_index` is absent, or is not unique in the file.
+    """
+    available = pd.read_csv(metadata_path,
+                            sep="\t",
+                            nrows=0,).columns.tolist()
+    wanted = [c for c in columns if c in available]
+    if "peptide_index" not in wanted:
+        raise ValueError("`peptide_index` is required in the metadata table but is absent.")
+
+    meta = pd.read_csv(metadata_path,
+                       sep="\t",
+                       usecols=wanted,
+                       low_memory=False,)
+    if meta["peptide_index"].duplicated().any():
+        raise ValueError("`peptide_index` is not unique in the metadata table; "
+                         "the merge would duplicate rows.")
+    return meta
+
+
+def add_diapasef_phossites(df,
+                           peptide_index_col="peptide_index",):
+    """
+    Rebuild the TMT-style `PhosSites` string and a localized-site count from `peptide_index`.
+
+    The diaPASEF output has no `PhosSites` / `LocalizedNumPhos` column. `peptide_index`
+    is `{protein}_{start}_{end}_{n_mods}_{n_sty}[_{positions}]`, whose optional trailing
+    field holds the localized S/T/Y positions; `phossites_from_peptide_index` (src/
+    dynamic_rpcst.py) converts it to the exact TMT format ('S565;T569'). The count is
+    then the diaPASEF stand-in for `LocalizedNumPhos`, and `n_localized_sty == 1`
+    selects the single-localized sites that kinase scoring is restricted to.
+
+    Args:
+        df: DataFrame carrying `peptide_index`.
+        peptide_index_col: name of the peptide-index column.
+
+    Returns:
+        A copy of df with two added columns: `PhosSites` (';'-joined positions, NaN when
+        nothing was localized) and `n_localized_sty` (int count, 0 when unlocalized).
+    """
+    from src.dynamic_rpcst import phossites_from_peptide_index
+
+    out = df.copy()
+    out["PhosSites"] = out[peptide_index_col].map(phossites_from_peptide_index,)
+    out["n_localized_sty"] = (out["PhosSites"]
+                              .fillna("")
+                              .astype(str)
+                              .apply(lambda s: len(s.split(";")) if s else 0,))
+    return out
+
+
+def add_diapasef_kinase_predictions(df,
+                                    uniprot_tsv_path,
+                                    top_n=5,
+                                    half_width=7,
+                                    verbose=True,):
+    """
+    Run the kinase-imputation pipeline on a diaPASEF site table.
+
+    diaPASEF has never been through `notebooks/05_downstream/kinase_prediction.ipynb`,
+    so the `predicted_kinase_*` columns do not exist on disk for this dataset. This
+    computes them in-place on whatever site subset is passed (a few thousand sites take
+    ~5 s). It restricts scoring to **single-localized** sites, exactly as the TMT route
+    does, so multiply-localized and unlocalized rows keep NaN — which XGBoost reads as
+    a category of its own.
+
+    Requires `PhosSites` and `n_localized_sty` from `add_diapasef_phossites`. Positions
+    are absolute 1-based protein positions in both pipelines, and diaPASEF `Start` was
+    verified to use the same 1-based convention `validate_against_uniprot` expects.
+
+    Args:
+        df: site-level DataFrame with protein_Id, peptide_seq, Start, PhosSites and
+            n_localized_sty.
+        uniprot_tsv_path: path to the UniProt sequence export used for the +/-7 windows.
+        top_n: number of ranked kinases to keep per site.
+        half_width: window half width (default 7 -> 15-mer, the PWM width).
+        verbose: print the window-building report and coverage counts.
+
+    Returns:
+        (annotated, report) where `annotated` is a copy of df with `kinase_window`,
+        `kinase_residue`, `uniprot_seq_match`, `predicted_kinase_1..top_n` and
+        `predicted_kinase_*_prob` added (NaN outside the scored subset), and `report`
+        is the dict of window-building counts from `add_kinase_windows`.
+    """
+    from src.kinase_prediction import (load_uniprot_sequences,
+                                       add_kinase_windows,
+                                       predict_top_kinases,)
+
+    required = ["protein_Id", "peptide_seq", "Start", "PhosSites", "n_localized_sty"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"missing columns for kinase prediction: {missing} "
+                         "(run add_diapasef_phossites first)")
+
+    seq_lookup = load_uniprot_sequences(uniprot_tsv_path,)
+    single = df[df["n_localized_sty"] == 1].copy()
+
+    windows, report = add_kinase_windows(single,
+                                         seq_lookup,
+                                         {"protein_id": "protein_Id",
+                                          "position":   "PhosSites",
+                                          "peptide":    "peptide_seq",
+                                          "start":      "Start",},
+                                         half_width=half_width,)
+    scored = predict_top_kinases(windows,
+                                 top_n=top_n,)
+
+    new_cols = (["kinase_window", "kinase_residue", "uniprot_seq_match"]
+                + [f"predicted_kinase_{i}" for i in range(1, top_n + 1)]
+                + [f"predicted_kinase_{i}_prob" for i in range(1, top_n + 1)])
+    new_cols = [c for c in new_cols if c in scored.columns]
+
+    annotated = df.merge(scored[["peptide_index"] + new_cols],
+                         on="peptide_index",
+                         how="left",)
+    annotated.index = df.index
+
+    # protein length from the same lookup — the diaPASEF table has no protein_length
+    annotated["protein_length"] = annotated["protein_Id"].map(
+        lambda acc: len(seq_lookup[acc]) if acc in seq_lookup else np.nan,)
+
+    if verbose:
+        print("window building:", report)
+        n = len(annotated)
+        scored_n = int(annotated["predicted_kinase_1"].notna().sum())
+        print(f"kinase predictions on {scored_n}/{n} sites "
+              f"({scored_n / n:.1%}); the rest are multiply-localized or unlocalized")
+    return annotated, report
+
+
+def build_bio_features_diapasef(df,
+                                top_k_kinases=25,
+                                numeric_cols=DIAPASEF_BIO_NUMERIC_COLS,
+                                annotation_cols=BIO_ANNOTATION_COLS,
+                                add_peptide_properties=True,):
+    """
+    Build the biological / intrinsic-metadata feature matrix (family A) for diaPASEF.
+
+    A thin wrapper over `build_bio_features` with the diaPASEF numeric-column list,
+    plus a block of peptide physicochemical properties (`pep_*`) from
+    `src/diapasef_artefact_correction.peptide_properties`.
+
+    That block is not cosmetic: net charge is the axis the IMAC/TiO2 enrichment
+    artefact separates on (see "Known issues" in CLAUDE.md). Including it makes the
+    artefact VISIBLE to the model — if `pep_net_charge` ranks high in SHAP, the
+    classifier is partly reading enrichment chemistry rather than signalling biology,
+    and the result should be re-run on the artefact-corrected table before it is
+    believed. Set `add_peptide_properties=False` to fit without that control.
+
+    Args:
+        df: site-level DataFrame after `add_diapasef_phossites` and
+            `add_diapasef_kinase_predictions`.
+        top_k_kinases: number of rank-1 predicted kinases to one-hot individually.
+        numeric_cols: numeric metadata columns (diaPASEF names; missing ones skipped).
+        annotation_cols: curated PhosphoSitePlus columns binarised to presence flags.
+        add_peptide_properties: append the `pep_*` physicochemical block.
+
+    Returns:
+        DataFrame (indexed like df) of engineered biological features, all numeric.
+    """
+    X = build_bio_features(df,
+                           top_k_kinases=top_k_kinases,
+                           numeric_cols=numeric_cols,
+                           annotation_cols=annotation_cols,)
+
+    # diaPASEF localization stand-in: how many S/T/Y were localized on this peptide
+    if "n_localized_sty" in df.columns:
+        X["n_localized_sty"] = pd.to_numeric(df["n_localized_sty"],
+                                             errors="coerce",)
+
+    if add_peptide_properties and "peptide_seq" in df.columns:
+        from src.diapasef_artefact_correction import peptide_properties
+
+        props = peptide_properties(df,
+                                   sequence_column="peptide_seq",
+                                   multiplicity_column="Multiplicity",)
+        props = props.add_prefix("pep_",)
+        X = pd.concat([X, props], axis=1,)
+
+    return X
+
+
+def get_switching_target(df,
+                         cell_line,
+                         prefix="switched_",):
+    """
+    Build a binary "did this site change cluster in this mutant?" target.
+
+    The diaPASEF-only alternative to a cluster-label target: instead of asking which
+    WT cluster a site is in, ask whether the mutant moved it. Requires the
+    `switched_{cell_line}` columns written by `diaPASEF_WT_centroid_transfer.ipynb`.
+
+    ⚠️ Read the result against the measured null, not against 50%. Switching vs WT is
+    56-72% per mutant against a 69.8% BRAF-duplicate null and a 73.7% WT split-half
+    null — i.e. NO mutant exceeds the null (CLAUDE.md, "WT-centroid transfer"). A
+    classifier that predicts switching is therefore predicting mostly measurement
+    noise and cluster-boundary geometry; treat any lift as a statement about which
+    sites are unstably assigned, never as a statement about the genotype.
+
+    Args:
+        df: the WT-centroid-transfer table.
+        cell_line: mutant cell-line name, e.g. 'BRAFS151A2'.
+        prefix: column-name prefix of the switching flags.
+
+    Returns:
+        (y, class_labels) as from get_target — y in {0,1}, labels [False, True].
+
+    Raises:
+        ValueError: if the switching column for this cell line is absent.
+    """
+    col = f"{prefix}{cell_line}"
+    if col not in df.columns:
+        raise ValueError(f"{col!r} not in the table; available: "
+                         f"{[c for c in df.columns if c.startswith(prefix)]}")
+    return get_target(df,
+                      col,)

@@ -14,26 +14,84 @@ import plotly.graph_objects as go
 # Utility
 # =============================================================================
 
-def uniprot_links_for(df, protein_list=[]):
+def uniprot_links_for(df,
+                      protein_list=None,
+                      description_cols=("description", "Protein Description",),):
+    """
+    Display a clickable UniProt link (plus the protein description) for each protein.
+
+    Each entry of `protein_list` may be a gene name (matched against `protein_name`) or a
+    UniProt accession (matched against `protein_Id`). Proteins absent from `df` still get a
+    link built from the string itself. Works on both table families: the TMT tables carry
+    the description as `description`, the diaPASEF (FragPipe DIA) tables as
+    `Protein Description` — the first one present in `description_cols` is used, and the
+    description is simply left out if none is present.
+
+    Args:
+        df: DataFrame with `protein_name` and `protein_Id` columns.
+        protein_list: gene names and/or UniProt accessions. NaN / empty entries are skipped.
+        description_cols: candidate description columns, tried in order.
+
+    Returns:
+        None (renders one HTML line per protein in the notebook).
+    """
+    if protein_list is None:
+        protein_list = []
+    desc_col = next((c for c in description_cols if c in df.columns), None,)
+
+    def _description(rows,):
+        """First description of the matched rows, trimmed before 'OS=' (empty if unavailable)."""
+        if desc_col is None or rows.empty:
+            return ""
+        value = rows[desc_col].dropna()
+        return str(value.iloc[0]).split("OS=")[0].strip() if not value.empty else ""
+
     for protein in protein_list:
-        if (protein not in df['protein_name'].values) and (protein not in df['protein_Id'].values):
-            uniprot_url = f"https://www.uniprot.org/uniprotkb/{protein}"
-            html_link = f'Protein {protein} is not in the database: <a href="{uniprot_url}" target="_blank">{protein}</a>'
-            display(HTML(html_link))
-        elif protein in df['protein_name'].values:
-            protein_ID = df.loc[df['protein_name'] == protein, 'protein_Id'].values[0]
-            protein_description = df.loc[df['protein_name'] == protein, 'description'].values[0]
-            protein_description = protein_description.split("OS=")[0]
+        if pd.isna(protein) or str(protein).strip() == "":
+            continue                                              # no name -> nothing to link
+        by_name = df.loc[df["protein_name"] == protein]
+        by_id = df.loc[df["protein_Id"] == protein]
+
+        if not by_name.empty:                                     # gene name found
+            protein_ID = by_name["protein_Id"].iloc[0]
             uniprot_url = f"https://www.uniprot.org/uniprotkb/{protein_ID}"
-            html_link = f'Link to protein {protein} <a href="{uniprot_url}" target="_blank">{protein_ID}</a>. {protein_description}'
-            display(HTML(html_link))
-        else:
-            protein_name = df.loc[df['protein_Id'] == protein, 'protein_name'].values[0]
-            protein_description = df.loc[df['protein_name'] == protein, 'description'].values[0]
-            protein_description = protein_description.split("OS=")[0]
+            html_link = (f'Link to protein {protein} <a href="{uniprot_url}" target="_blank">'
+                         f'{protein_ID}</a>. {_description(by_name)}')
+        elif not by_id.empty:                                     # accession found
+            protein_name = by_id["protein_name"].iloc[0]
             uniprot_url = f"https://www.uniprot.org/uniprotkb/{protein}"
-            html_link = f'Link to protein {protein_name} <a href="{uniprot_url}" target="_blank">{protein}</a>. {protein_description}'
-            display(HTML(html_link))
+            html_link = (f'Link to protein {protein_name} <a href="{uniprot_url}" target="_blank">'
+                         f'{protein}</a>. {_description(by_id)}')
+        else:                                                     # not in the table
+            uniprot_url = f"https://www.uniprot.org/uniprotkb/{protein}"
+            html_link = (f'Protein {protein} is not in the database: '
+                         f'<a href="{uniprot_url}" target="_blank">{protein}</a>')
+        display(HTML(html_link))
+
+
+# Previous version, kept for comparison. Failed on the diaPASEF tables (no `description`
+# column -> KeyError) and on accessions (description looked up by protein_name == accession
+# -> IndexError).
+# def uniprot_links_for(df, protein_list=[]):
+#     for protein in protein_list:
+#       if (protein not in df['protein_name'].values) and (protein not in df['protein_Id'].values):
+#           uniprot_url = f"https://www.uniprot.org/uniprotkb/{protein}"
+#           html_link = f'Protein {protein} is not in the database: <a href="{uniprot_url}" target="_blank">{protein}</a>'
+#           display(HTML(html_link))
+#       elif protein in df['protein_name'].values:
+#           protein_ID = df.loc[df['protein_name'] == protein, 'protein_Id'].values[0]
+#           protein_description = df.loc[df['protein_name'] == protein, 'description'].values[0]
+#           protein_description = protein_description.split("OS=")[0]
+#           uniprot_url = f"https://www.uniprot.org/uniprotkb/{protein_ID}"
+#           html_link = f'Link to protein {protein} <a href="{uniprot_url}" target="_blank">{protein_ID}</a>. {protein_description}'
+#           display(HTML(html_link))
+#       else:
+#           protein_name = df.loc[df['protein_Id'] == protein, 'protein_name'].values[0]
+#           protein_description = df.loc[df['protein_name'] == protein, 'description'].values[0]
+#           protein_description = protein_description.split("OS=")[0]
+#           uniprot_url = f"https://www.uniprot.org/uniprotkb/{protein}"
+#           html_link = f'Link to protein {protein_name} <a href="{uniprot_url}" target="_blank">{protein}</a>. {protein_description}'
+#           display(HTML(html_link))
 
 
 # =============================================================================

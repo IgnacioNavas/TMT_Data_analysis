@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import pickle
 from itertools import islice
+from typing import Sequence
 from pathlib import Path
 
 import cvxpy as cp
@@ -70,6 +71,17 @@ ALLOWED_ACTIVATION_TIMES = (0, 2, 5, 10, 15, 90,)
 
 # Charged on every edge so that a zero-cost cycle can never be free; see build_ilp.
 EDGE_EPSILON = 1e-4
+
+# Edge classes that represent curated, experimentally documented evidence rather than a motif
+# prediction. `curated_bonus` in select_network subtracts from the cost of these edges only.
+CURATED_EVIDENCE_CLASSES = ("literature", "signor",)
+
+# Default reward for curated evidence, measured 2026-09-17. Pure parsimony cannot recover a
+# canonical cascade: entering a kinase through a site the model already selected costs nothing,
+# so no positively-priced curated edge can compete. 0.1 is the smallest value that makes a curated
+# edge's effective cost negative, and it is a modelling choice — "documented biology is worth
+# including" — not something the data decided.
+DEFAULT_CURATED_BONUS = 0.1
 
 # §4.0. Edge price by evidence class. The kinase-substrate table's `score` column is NOT a
 # confidence on a common scale: measured medians are kinlib-Strict 0.9951, combined-Strict 0.9935,
@@ -1004,6 +1016,8 @@ def select_network(graph: nx.DiGraph,
                    solver: str | None = None,
                    mip_gap: float = 0.05,
                    time_limit: int = 300,
+                   curated_bonus: float = DEFAULT_CURATED_BONUS,
+                   force_edges: Sequence | None = None,
                    max_cycle_rounds: int = 5,
                    max_cycles_per_round: int = 200,
                    verbose: bool = False,) -> dict:
@@ -1042,6 +1056,18 @@ def select_network(graph: nx.DiGraph,
       mip_gap: Relative MIP optimality gap at which the solver may stop.
       time_limit: Solver time limit in seconds, applied to each solve of the cycle-elimination
         loop, so the total time can be up to (1 + max_cycle_rounds) times this.
+      curated_bonus: Subtracted from the cost of every curated edge (literature or SIGNOR).
+        Defaults to DEFAULT_CURATED_BONUS (0.1); pass 0.0 for pure parsimony, which measurably does
+        *not* recover canonical cascades: an explanation through a site the model already selected costs nothing,
+        so no positively-priced curated edge can ever compete with it. A bonus large enough to make
+        a curated edge's cost negative changes the question from "what is the cheapest explanation"
+        to "what is the cheapest explanation, given that documented biology is worth including".
+        That is a modelling choice and must be reported as one, not tuned quietly.
+      force_edges: Edges constrained to be selected, as (source, target) pairs. Use to test whether
+        a route is *possible* and what it costs, rather than whether it is preferred: a forced run
+        that comes back infeasible says the route contradicts the temporal data, and one that comes
+        back optimal gives the price of the canonical answer. Edges absent from the candidate graph
+        are reported in the result rather than silently ignored.
       max_cycle_rounds: How many times a cycle found in the selection may be forbidden and the
         problem re-solved. 0 disables cycle elimination and can return a non-DAG.
       max_cycles_per_round: Cap on how many cycles are enumerated and forbidden per round, so a
@@ -1089,6 +1115,11 @@ def select_network(graph: nx.DiGraph,
     edge_costs = np.array([float(data["cost"]) if "cost" in data
                            else 1.0 - float(data.get("weight", 1.0))
                            for _, _, data in kept_edges]) + EDGE_EPSILON
+    if curated_bonus:
+        is_curated = np.array([1.0 if data.get("resource_class") in CURATED_EVIDENCE_CLASSES
+                               else 0.0
+                               for _, _, data in kept_edges])
+        edge_costs = edge_costs - curated_bonus * is_curated
 
     prizes = np.array([float(data.get("prize", 0.0)) for _, data in graph.nodes(data=True)])
     root_i = node_index[root_name]
@@ -1131,6 +1162,18 @@ def select_network(graph: nx.DiGraph,
             backward.append(j)
     if forward:
         constraints.append(edge_vars[np.array(forward)] + edge_vars[np.array(backward)] <= 1)
+
+    forced_missing = []
+    if force_edges:
+        forced_indices = []
+        for edge in force_edges:
+            index = edge_position.get(tuple(edge))
+            if index is None:
+                forced_missing.append(tuple(edge))
+            else:
+                forced_indices.append(index)
+        if forced_indices:
+            constraints.append(edge_vars[np.array(forced_indices)] == 1)
 
     latent_time_vars = None
     if latent_nodes:
@@ -1256,6 +1299,7 @@ def select_network(graph: nx.DiGraph,
             "candidate_nodes": n_nodes,
             "candidate_edges": n_edges,
             "edges_dropped_by_time": dropped_by_time,
+            "forced_edges_missing": forced_missing,
             "cycle_rounds": rounds,
             "cycles_removed": cycles_removed,
             "node_values": node_vars.value,

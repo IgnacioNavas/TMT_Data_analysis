@@ -541,7 +541,8 @@ def adaptive_kmeans_clustering(df_to_cluster,
                                random_state=0,
                                transpose=False,
                                verbose=True,
-                               testing=False,):
+                               testing=False,
+                               barycenter_calculations=False,):
     """
     Cluster phosphosite time-series with adaptive divisive-then-agglomerative KMeans.
 
@@ -594,10 +595,23 @@ def adaptive_kmeans_clustering(df_to_cluster,
             (n_sites, timepoints, dimensions).
         verbose: if True, print column selection and every split/merge decision.
         testing: if True, also return the AdaptiveClusteringResult object.
+        barycenter_calculations: only used with testing=True. If True, also return
+            the Euclidean distance from every site to every FINAL cluster
+            barycenter (centroid) — the adaptive counterpart of the
+            `barycenters_distances` returned by `tslearn_clustering_KMeans`
+            (`TimeSeriesKMeans.fit_transform`). Computed directly from the final
+            centroids, so no extra KMeans fit is run and the distances belong to the
+            post-split / post-merge partition, not to the initial fit.
 
     Returns:
         If testing is False: df_to_cluster with the new label column.
-        If testing is True: (df_to_cluster, AdaptiveClusteringResult).
+        If testing is True and barycenter_calculations is False:
+            (df_to_cluster, AdaptiveClusteringResult).
+        If testing is True and barycenter_calculations is True:
+            (df_to_cluster, AdaptiveClusteringResult, barycenters_distances), where
+            barycenters_distances is an ndarray of shape (n_sites, n_final_clusters);
+            column j is the cluster with the j-th smallest label, i.e.
+            sorted(np.unique(result.labels)) (labels can have gaps after merging).
     """
     if condition_for_clustering is None:
         condition_for_clustering = []
@@ -720,6 +734,11 @@ def adaptive_kmeans_clustering(df_to_cluster,
                                               "exclude_full": exclude_full,},)
 
     if testing:
+        if barycenter_calculations:
+            # distance of every site to every final barycenter (n_sites, n_final_clusters),
+            # same quantity as TimeSeriesKMeans.fit_transform in tslearn_clustering_KMeans
+            barycenters_distances = distance_to_centroids(result,)
+            return df_to_cluster, result, barycenters_distances
         return df_to_cluster, result
     return df_to_cluster
 

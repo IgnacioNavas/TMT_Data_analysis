@@ -1,0 +1,295 @@
+---
+title: "limma (proteome, diaPASEF) — timepoints vs starve and mutants vs WT"
+output: html_notebook
+---
+
+# Purpose
+
+Protein-level statistics for the proteome dataset (`Experiment/proteomics_diaPASEF/`, 8 cell lines ×
+`full`, `starve`, EGF 15 and 90 min × 3 replicates), computed on the `log2:abs` columns written by
+`Proteomics.ipynb`.
+
+Two families of comparisons are produced:
+
+1. **Each timepoint against the starve control of the same cell line** — `full`, 15 and 90 min vs
+   `starve`, plus an omnibus *F* per cell line over the two stimulation timepoints. The proteome is
+   not expected to move within 90 min, so this family is mostly a negative control of the data.
+2. **Each mutant cell line against WT at the same timepoint** — `full` vs `full`, `starve` vs
+   `starve`, 15 vs 15, 90 vs 90, plus an omnibus *F* per mutant over the four timepoints
+   (*"does this protein differ from WT at any timepoint?"*).
+
+# The model
+
+One model is fitted to all runs:
+
+```
+log2:abs ~ 0 + group          group = cell line × timepoint (32 groups)
+```
+
+Every comparison of both families is a contrast between two group means of that single fit, so a
+protein's residual variance is pooled over all 32 groups (up to 63 residual df instead of the 8 a
+per-cell-line fit would give). The runs are independent injections, so there is no blocking term —
+the same reasoning as in `limma_for_pvalues_diapasef.rmd`.
+
+`eBayes(trend = TRUE, robust = TRUE)` moderates the variances with an intensity-dependent prior
+(limma-trend), the usual choice for label-free protein intensities where low-abundance proteins are
+noisier.
+
+**Which proteins are tested.** Missingness is per run. A contrast is tested for a protein only if
+**both** of its groups have at least `MIN_OBS` quantified runs; otherwise every statistic of that
+contrast is `NA`. BH-FDR is applied within each contrast over the tested proteins. An omnibus *F* is
+`NA` unless all of its contrasts were tested.
+
+**NA means "not tested", never "not significant".** Never `.fillna(0)` these columns.
+
+There are 24 + 28 contrasts; the per-contrast FDRs have no joint error control across contrasts —
+use the omnibus columns to ask "anywhere?".
+
+# Caveat: run depth is the main axis of variation in this dataset
+
+The runs differ strongly in depth: from 95 to 2,019 missing proteins out of 7,862. The shallow runs
+are not just incomplete, their quantities are distorted:
+
+- **Abundance-dependent compression.** In the shallowest runs the low-abundance proteins read about
+  +1.2 log2 too high and the most abundant about −0.4 too low, relative to the deep runs. A single
+  offset per run (median normalisation) cannot remove this; `NORMALIZE <- "cyclicloess"` (default)
+  fits it per run and removes most of it.
+- **More noise.** After normalisation a shallow run still scatters ~1.0 log2 around the deep-run
+  mean of each protein, against ~0.3 for a deep run, and the first principal component of the
+  samples keeps tracking the number of missing values.
+
+Where a group contains two shallow runs (e.g. `EGFRT693A full`, `BRAFS151A1 starve`,
+`SHOC2T71A starve`), its contrasts return hundreds to thousands of "significant" proteins, while
+cell lines whose runs are all deep (`BRAFS151A2`, `SOS1S1178A`) return a handful — which is the
+expected answer for timepoint vs starve. Those large counts are a run-quality artefact, not biology.
+
+**Origin (found 2026-11-23):** depth follows acquisition order. Runs 3–57 of the first acquisition day
+(28 Oct) degrade steadily (missing proteins 250 → 2,000), runs 58–65 failed, and runs 66–105 plus the 4 Nov
+re-injections are healthy. It is an instrument problem; the fix is re-injecting those samples, not a
+normalisation.
+
+The input table has re-injection 69 removed (it repeated run 066 by error), so `BRAFS151A1 full r1` is
+run 066 alone and `SOS1S1178A starve` has two replicates.
+
+The chunk **Run quality** lists the runs, and **Sensitivity to shallow runs** refits the model
+without them (`MAX_RUN_MISSING_CHECK`) so the two answers can be compared. To make an exclusion the
+actual analysis, set `MAX_RUN_MISSING` (or name runs in `EXCLUDE_RUNS`) in the parameters — but note
+that with a threshold of 600, 29 of the 95 runs go and 12 of the 32 groups are left with fewer than
+two runs.
+
+# Parameters
+
+```{r setup}
+suppressPackageStartupMessages(library(limma))
+
+# src/ has to be found before find_project_root() is available: knitting runs with this file's
+# folder as the working directory, running chunks from the IDE console with the project root.
+SRC_DIR <- NULL
+for (candidate in c("src", file.path("..", "..", "src"))) {
+  if (file.exists(file.path(candidate, "r_utils.R"))) {
+    SRC_DIR <- normalizePath(candidate)
+    break
+  }
+}
+if (is.null(SRC_DIR)) {
+  stop("setup: cannot find src/ from '", getwd(),
+       "'. Set the working directory to the project root or to notebooks/01_preprocessing/.")
+}
+source(file.path(SRC_DIR, "r_utils.R"))            # find_project_root, muffle_warnings, ...
+source(file.path(SRC_DIR, "limma_common.R"))       # sort_timepoints, add_test_columns
+source(file.path(SRC_DIR, "limma_proteomics.R"))   # prot_* functions
+
+PROJECT_ROOT <- find_project_root()
+
+# --- input / output -------------------------------------------------------------------
+# PROTEOMICS_LIMMA_INPUT / PROTEOMICS_LIMMA_OUTDIR (environment variables) override the paths.
+INPUT_FILE <- Sys.getenv("PROTEOMICS_LIMMA_INPUT",
+                         file.path(PROJECT_ROOT, "Experiment", "proteomics_diaPASEF", "Processed",
+                                   "20261123_proteomics_transformed.tsv"))
+OUT_DIR    <- Sys.getenv("PROTEOMICS_LIMMA_OUTDIR", dirname(INPUT_FILE))
+OUT_STATS  <- file.path(OUT_DIR, sub("_transformed\\.tsv$", "_limma_pvalues.tsv", basename(INPUT_FILE)))
+# The statistics are merged onto the transformed table in Proteomics.ipynb (merge_limma_results).
+KEY        <- "protein_name"
+
+# --- model ----------------------------------------------------------------------------
+CELL_LINES     <- c("WT", "EGFRT693A", "BRAFS151A1", "SOS1S1178A",
+                    "SHOC2T71A", "BRAFS151A2", "GAB1Y259A", "RPS6KA3S375A")
+CONDITION      <- "EGF"
+CONTROL        <- "starve"        # reference timepoint of family 1
+REFERENCE_LINE <- "WT"            # reference cell line of family 2
+NORMALIZE      <- "cyclicloess"   # "none" | "median" (complete-case) | "cyclicloess" | "quantile"
+MIN_OBS        <- 2               # quantified runs required in EACH group of a contrast
+TREND          <- TRUE            # eBayes: intensity-dependent prior variance
+ROBUST         <- TRUE            # eBayes: robust prior
+OMNIBUS_EXCLUDE <- c("full")      # timepoints left out of the vs-starve omnibus F
+
+# --- run exclusion --------------------------------------------------------------------
+# See "Caveat: run depth". Inf / empty keeps every run (the analysis as requested).
+MAX_RUN_MISSING <- Inf            # drop runs with more missing proteins than this
+EXCLUDE_RUNS    <- character(0)   # log2:abs column names of runs to drop explicitly
+MAX_RUN_MISSING_CHECK <- 600      # threshold used only by the sensitivity chunk
+
+VERBOSE <- TRUE
+options(tmt.verbose = VERBOSE,
+        width = 160)
+
+cat("limma version :", as.character(packageVersion("limma")), "\n")
+cat("project root  :", PROJECT_ROOT, "\n")
+cat("input         :", INPUT_FILE, "\n")
+cat("output (stats):", OUT_STATS, "\n")
+
+if (!file.exists(INPUT_FILE)) {
+  stop("input file not found: ", INPUT_FILE,
+       "\nRun the 'Data transformation' section of Proteomics.ipynb first.")
+}
+```
+
+# Fit
+
+```{r fit}
+df <- prot_read_dataset(INPUT_FILE,
+                        key = KEY)
+cat("dataset:", nrow(df), "proteins x", ncol(df), "columns\n")
+
+out <- prot_run_limma(df,
+                      cell_lines      = CELL_LINES,
+                      key             = KEY,
+                      condition       = CONDITION,
+                      control         = CONTROL,
+                      reference_line  = REFERENCE_LINE,
+                      normalize       = NORMALIZE,
+                      exclude_runs    = EXCLUDE_RUNS,
+                      max_run_missing = MAX_RUN_MISSING,
+                      min_obs         = MIN_OBS,
+                      trend           = TREND,
+                      robust          = ROBUST,
+                      omnibus_exclude = OMNIBUS_EXCLUDE)
+
+cat("runs fitted:", nrow(out$samples), " excluded:", length(out$excluded), "\n")
+if (length(out$excluded) > 0) cat(paste0("  - ", out$excluded, collapse = "\n"), "\n")
+```
+
+# Run quality
+
+Runs per group, then every run with its number of missing proteins and its median over the proteins
+quantified in all runs, before and after normalisation (relative to the mean run; 0 = aligned).
+
+```{r run-quality}
+print(table(out$samples$cell_line, out$samples$timepoint)[CELL_LINES,
+                                                           sort_timepoints(unique(out$samples$timepoint))])
+
+quality <- data.frame(run             = sub("_log2:abs", "", out$runs_before$column),
+                      n_missing       = out$runs_before$n_missing,
+                      median_before   = out$runs_before$complete_median,
+                      median_after    = out$runs_after$complete_median,
+                      stringsAsFactors = FALSE)
+print(quality[order(-quality$n_missing), ], row.names = FALSE)
+
+# does the first principal component of the fitted matrix still track run depth?
+complete <- out$matrix[stats::complete.cases(out$matrix), ]
+pca      <- stats::prcomp(t(complete - rowMeans(complete)))
+cat(sprintf("\nPC1 explains %.1f%% of the variance; Spearman correlation with n_missing = %.2f\n",
+            100 * summary(pca)$importance[2, 1],
+            stats::cor(pca$x[, 1], out$runs_before$n_missing, method = "spearman")))
+```
+
+# Results: each timepoint vs starve, per cell line
+
+`n_fdr05` = proteins at FDR < 0.05, `n_fdr05_fc1` = of those, |log2 FC| ≥ 1.
+
+```{r summary-vs-starve}
+summary_table <- out$summary
+print(summary_table[summary_table$family == "vs_control", -1], row.names = FALSE)
+```
+
+# Results: each mutant vs WT, per timepoint
+
+```{r summary-vs-wt}
+print(summary_table[summary_table$family == "vs_reference", -1], row.names = FALSE)
+```
+
+# Sensitivity to shallow runs
+
+The same model refitted without the runs that have more than `MAX_RUN_MISSING_CHECK` missing
+proteins. A contrast whose group is left with fewer than `MIN_OBS` runs is not tested
+(`n_tested_check` = 0, or `NA` when the group is gone entirely).
+
+Read it in both directions. A count that was large and is no longer testable came from groups made
+of shallow runs. A count that **rises** (WT 15 min: 23 → 359 on the 2026-11-16 table) shows the other
+half of the problem: the shallow runs inflate the pooled variance of the joint model, so removing
+them makes every remaining contrast more sensitive — including to the depth differences among the
+runs that are left. Depth is a continuous quality axis, not a few bad runs; no threshold gives a
+clean answer, and neither table should be read as biology without checking the runs behind it.
+
+```{r sensitivity}
+out_check <- prot_run_limma(df,
+                            cell_lines      = CELL_LINES,
+                            key             = KEY,
+                            condition       = CONDITION,
+                            control         = CONTROL,
+                            reference_line  = REFERENCE_LINE,
+                            normalize       = NORMALIZE,
+                            exclude_runs    = EXCLUDE_RUNS,
+                            max_run_missing = MAX_RUN_MISSING_CHECK,
+                            min_obs         = MIN_OBS,
+                            trend           = TREND,
+                            robust          = ROBUST,
+                            omnibus_exclude = OMNIBUS_EXCLUDE)
+cat("runs dropped by the check:", length(out_check$excluded), "of",
+    nrow(out$samples) + length(out$excluded) - length(EXCLUDE_RUNS), "\n")
+print(table(out_check$samples$cell_line, out_check$samples$timepoint)[CELL_LINES,
+      sort_timepoints(unique(out_check$samples$timepoint))])
+
+comparison <- merge(out$summary,
+                    out_check$summary,
+                    by = c("family", "cell_line", "test"),
+                    all.x = TRUE,
+                    suffixes = c("", "_check"),
+                    sort = FALSE)
+comparison <- comparison[, c("family", "cell_line", "test",
+                             "n_tested", "n_fdr05", "n_tested_check", "n_fdr05_check")]
+print(comparison[order(match(comparison$family, c("vs_control", "vs_reference")),
+                       match(comparison$cell_line, CELL_LINES)), ],
+      row.names = FALSE)
+```
+
+# Write
+
+The statistics alone (key + statistics columns), next to the input. They are merged onto the
+transformed table in the last section of `Proteomics.ipynb` with `merge_limma_results()`. An existing
+file is never replaced.
+
+```{r write}
+stopifnot(identical(out$results[[KEY]], df[[KEY]]))
+if (file.exists(OUT_STATS)) {
+  stop("write: ", OUT_STATS, " exists — rename it or set PROTEOMICS_LIMMA_OUTDIR before re-running.")
+}
+write.table(out$results, OUT_STATS, sep = "\t", row.names = FALSE, quote = FALSE, na = "NA")
+cat("wrote", OUT_STATS, "-", nrow(out$results), "rows x", ncol(out$results), "columns\n")
+```
+
+# Output columns
+
+Family 1 — timepoint vs starve of the same cell line (`full`, `15`, `90`):
+
+| Column | Meaning |
+|---|---|
+| `WT_log2:limmaFC_EGF_15` | log2 fold change vs starve, estimated in the model on the **normalised** values (so it differs slightly from `log2:mean(15) − log2:mean(starve)` unless `NORMALIZE <- "none"`) |
+| `WT_log2:pvalue_EGF_15` / `FDR` / `adjustedFDR` | moderated *t* p-value, BH-FDR within the contrast, `-log10(FDR)` |
+| `WT_log2:Fpvalue_EGF_omnibus` / `FFDR` / `adjustedFFDR` | omnibus *F*: differs from starve at 15 **or** 90 min (`full` excluded) |
+
+Family 2 — mutant vs WT at the same timepoint (`full`, `starve`, `15`, `90`); the quantity carries
+the `vsWT` tag so the two families cannot be mixed up:
+
+| Column | Meaning |
+|---|---|
+| `EGFRT693A_log2:limmaFCvsWT_EGF_starve` | log2(mutant) − log2(WT) at that timepoint |
+| `EGFRT693A_log2:pvaluevsWT_EGF_starve` / `FDRvsWT` / `adjustedFDRvsWT` | moderated *t* p-value, BH-FDR within the contrast, `-log10(FDR)` |
+| `EGFRT693A_log2:FpvaluevsWT_EGF_omnibus` / `FFDRvsWT` / `adjustedFFDRvsWT` | omnibus *F*: differs from WT at **any** of the four timepoints |
+
+The omnibus *F* uses the contrast correlation of the full design, which is exact for proteins
+quantified in every run and an approximation for the others.
+
+```{r session-info}
+sessionInfo()
+```

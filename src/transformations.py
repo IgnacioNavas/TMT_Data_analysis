@@ -370,6 +370,59 @@ def compute_fold_change(df: pd.DataFrame,
     return result
 
 
+def compute_full_fold_change(df: pd.DataFrame,
+                             log2_groups: dict,
+                             cell_line: str = "WT",
+                             reference: str = "full",) -> pd.DataFrame:
+    """
+    Compute log2 fold change relative to the full-media control for each treatment.
+    log2:FFC(timepoint) = log2:mean(timepoint) − log2:mean(full)
+
+    Counterpart of compute_fold_change(), which uses starve as the reference. Here every
+    timepoint is compared against cells growing in full media, so log2:FFC_full is
+    identically 0 and log2:FFC_starve = −log2:FC_full (the effect of starvation itself).
+    Each treatment uses its own full column, exactly as log2:FC uses its own starve.
+
+    Output column order: all timepoints per condition in the same temporal order as
+    log2:FC (full, starve, 1, 2, 5, ...), then the next condition.
+    Output column names:  {cell_line}_log2:FFC_{treatment}_{timepoint}
+
+    Args:
+        df: DataFrame with log2:mean columns (produced by compute_log2_stats).
+        log2_groups: nested dict returned by compute_log2_abs(), {cell_line: {condition: {timepoint: [cols]}}}.
+        cell_line: cell line identifier prefix, e.g. 'WT'.
+        reference: timepoint used as the reference, default 'full'.
+
+    Returns:
+        Copy of df with the new log2:FFC columns appended. A site with no full-media
+        abundance has no reference, so its log2:FFC stays NaN.
+    """
+    result = df.copy()
+    fold_changes = {}
+
+    for condition, timepoints in log2_groups[cell_line].items():
+        treatment = condition.strip('_')
+
+        full_col = f"{cell_line}_log2:mean_{treatment}_{reference}"
+        if full_col not in result.columns:
+            warnings.warn(
+                f"compute_full_fold_change: reference column '{full_col}' "
+                f"not found — skipping FFC for treatment '{treatment}'."
+            )
+            continue
+
+        for timepoint in _sort_timepoints(timepoints.keys()):
+            mean_col = f"{cell_line}_log2:mean_{treatment}_{timepoint}"
+            if mean_col not in result.columns:
+                continue
+            ffc_col = f"{cell_line}_log2:FFC_{treatment}_{timepoint}"
+            fold_changes[ffc_col] = result[mean_col] - result[full_col]
+
+    result = pd.concat([result, pd.DataFrame(fold_changes, index=result.index)], axis=1)
+
+    return result
+
+
 def compute_scaled_fc(df: pd.DataFrame,
                       cell_line: str = "WT",
                       conditions: list = ['_EGF_', '_INS_', '_EGFnINS_']) -> pd.DataFrame:
@@ -874,8 +927,9 @@ def run_all_transformations(df: pd.DataFrame,
         3. log2:abs (per replicate, zeros treated as NaN)
         4. log2:mean, log2:median, log2:sd
         5. log2:FC  (fold change vs. starve, per treatment)
-        6. log2:scaled (max-normalized fold change)
-        7. log2:zscore (per-site z-score of the temporal profile, per condition per cell line)
+        6. log2:FFC (fold change vs. full media, per treatment)
+        7. log2:scaled (max-normalized fold change, from log2:FC)
+        8. log2:zscore (per-site z-score of the temporal profile, per condition per cell line, from log2:FC)
 
     No statistics (p-values / FDR) are computed here — differential testing is done
     downstream with the limma package in R.
@@ -921,6 +975,9 @@ def run_all_transformations(df: pd.DataFrame,
         result, log2_groups = compute_log2_abs(result, groups, cell_line=cell_line)
         result = compute_log2_stats(result, log2_groups, cell_line=cell_line)
         result = compute_fold_change(result, log2_groups, cell_line=cell_line)
+        result = compute_full_fold_change(result,
+                                          log2_groups,
+                                          cell_line=cell_line,)
         result = compute_scaled_fc(result, cell_line=cell_line, conditions=conditions)
         result = compute_zscore_fc(result, cell_line=cell_line, conditions=conditions)
         # Statistics removed — p-values / FDR are computed downstream with limma (R):
@@ -1831,6 +1888,87 @@ def dia_compute_wt_fold_change(df: pd.DataFrame,
     return pd.concat([df.copy(), pd.DataFrame(wt_fc_cols, index=df.index)], axis=1)
 
 
+def dia_compute_full_fold_change(df: pd.DataFrame,
+                                 cell_lines: list = None,
+                                 conditions: list = None,
+                                 reference: str = "full",
+                                 verbose: bool = True,) -> pd.DataFrame:
+    """
+    Compute the log2 fold change of every cell line against its OWN full-media control.
+
+        log2:FFC(cell line X, t) = log2:mean(X, t) − log2:mean(X, full)
+
+    diaPASEF counterpart of the TMT `compute_full_fold_change()`. Where log2:FC uses each
+    cell line's own starve and log2:wtFC uses the WT starve, log2:FFC uses each cell line's
+    own full-media sample, so:
+      - log2:FFC_full is identically 0;
+      - log2:FFC_starve = −log2:FC_full, i.e. the effect of the 2 h starvation itself;
+      - log2:FFC(t) = log2:FC(t) − log2:FC_full.
+
+    Columns are written for every timepoint present, `full` and `starve` included, in the
+    same numeric temporal order as log2:FC (full, starve, 2, 5, 10, 15, 20, 30, 90). The
+    reference is matched per cell line and per condition.
+
+    Missing values: a site with no full-media abundance in cell line X has no reference, so
+    every log2:FFC of that site stays NaN in X (NaN, never 0). This is independent of the
+    starve: a site can have a log2:FC but no log2:FFC, or the reverse; the counts are reported.
+
+    Output column names:
+        {cell_line}_log2:FFC_{treatment}_{timepoint}
+
+    Args:
+        df: DataFrame with log2:mean columns (produced by run_diapasef_transformations /
+            dia_compute_log2_stats).
+        cell_lines: cell-line prefixes to process, matched on the exact first field; None
+            (default) processes every cell line with log2:mean columns.
+        conditions: condition names, e.g. ['_EGF_'] or ['EGF']; None auto-detects.
+        reference: timepoint used as the baseline, default 'full'.
+        verbose: if True, print per cell line × condition how many sites got a log2:FFC.
+
+    Returns:
+        Copy of df with the new log2:FFC columns appended.
+    """
+    groups = _enumerate_data_columns(df,
+                                     "log2:mean",
+                                     cell_lines=cell_lines,
+                                     conditions=conditions,)
+    if not groups:
+        warnings.warn("dia_compute_full_fold_change: no log2:mean columns found — nothing to do.")
+        return df.copy()
+
+    ffc_cols = {}
+    report = []
+
+    for cell_line, conditions_found in groups.items():
+        for condition, tp_cols in conditions_found.items():
+            ref_col = tp_cols.get(reference)
+            if ref_col is None:
+                warnings.warn(f"dia_compute_full_fold_change: '{cell_line}_log2:mean_{condition}_"
+                              f"{reference}' not found — skipping log2:FFC for {cell_line} / {condition}.")
+                continue
+
+            ref = df[ref_col]
+            for timepoint, mean_col in tp_cols.items():      # already in temporal order
+                ffc_cols[f"{cell_line}_log2:FFC_{condition}_{timepoint}"] = df[mean_col] - ref
+
+            measured = df[list(tp_cols.values())].notna().any(axis=1)
+            report.append({"cell_line": cell_line,
+                           "condition": condition,
+                           "n_timepoints": len(tp_cols),
+                           "n_with_ffc": int((measured & ref.notna()).sum()),
+                           "n_no_reference": int((measured & ref.isna()).sum()),
+                           "n_sites": len(df),})
+
+    if verbose and report:
+        print(f"log2:FFC — {len(ffc_cols)} columns, baseline: own '{reference}':")
+        for row in report:
+            print(f"  {row['cell_line']:<14} {row['condition']:<8} {row['n_timepoints']} tps | "
+                  f"FFC at >=1 tp: {row['n_with_ffc']:>6} / {row['n_sites']} | "
+                  f"measured but no {reference}: {row['n_no_reference']:>6}")
+
+    return pd.concat([df.copy(), pd.DataFrame(ffc_cols, index=df.index)], axis=1)
+
+
 def add_peak_timepoints(df: pd.DataFrame,
                         cell_lines: list = None,
                         conditions: list = None,
@@ -1925,6 +2063,183 @@ def add_peak_timepoints(df: pd.DataFrame,
             print(f"  {row['column']:<34} {shown} | no data: {row['n_missing']}")
 
     return pd.concat([df.copy(), pd.DataFrame(peak_cols, index=df.index)], axis=1)
+
+
+def _timepoint_label(value):
+    """
+    Normalise a stored peak label to the string form add_peak_timepoints writes.
+
+    A peak column read back from a .tsv is parsed as float when it holds only minutes
+    (10 -> 10.0), so it would never equal the string '10'.
+
+    Args:
+        value: stored label (str, int, float or NaN).
+
+    Returns:
+        The label as a string ('10', 'full'), or None for a missing value.
+    """
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return None
+    if isinstance(value, (int, float, np.integer, np.floating)) and float(value).is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def add_peak_rise(df: pd.DataFrame,
+                  cell_lines: list = None,
+                  conditions: list = None,
+                  exclude_timepoints: tuple = ("full", "starve",),
+                  nan_on_gap: bool = True,
+                  gap_scope: str = "series",
+                  verbose: bool = True,) -> pd.DataFrame:
+    """
+    Label, per site, the largest step that BUILDS the peak: {cell_line}_peak:rise_{condition}.
+
+    `peak:step` (add_peak_timepoints) is the largest |log2:step| anywhere in the profile, so on a
+    transient site the fall after the maximum often wins. `peak:rise` answers a narrower question:
+    in which interval did the site move most TOWARDS its maximum? Three rules:
+
+        1. window — only steps arriving at or before the peak:FC timepoint. A step column is
+           named after the timepoint it arrives at, so the step INTO the peak is included; a
+           site peaking at the first stimulation timepoint gets that timepoint.
+        2. direction — only steps with the same sign as log2:FC at the peak, and the largest of
+           those wins (most positive for an upregulated site, most negative for a downregulated
+           one). Ties go to the earliest timepoint. A peak with log2:FC exactly 0 gives NaN.
+        3. continuity — with nan_on_gap=True, a site with a missing timepoint in the time series
+           gets NaN (a step across a gap does not exist, so the largest rise cannot be located).
+           gap_scope sets where a gap counts: 'series' = any stimulation timepoint (starve to the
+           last timepoint; a gap after the peak also means the measured peak may not be the true
+           one), 'window' = only timepoints up to the peak. With nan_on_gap=False the largest
+           same-direction step among the observed ones in the window is used.
+
+    With a complete window the steps sum to log2:FC at the peak, so at least one step has the
+    peak's sign and the label always exists. peak:FC is recomputed here with the same rule as
+    add_peak_timepoints (largest |log2:FC|, exclude_timepoints removed, ties to the earliest), so
+    the function does not depend on a stored peak column; if one is present, disagreements are
+    reported. Like the other peak columns this is a flat per-site annotation, ignored by
+    ColumnSpec.select(). An existing peak:rise column is replaced.
+
+    Args:
+        df: DataFrame with the log2:FC and log2:step columns.
+        cell_lines: cell-line prefixes to process; None (default) auto-detects all of them.
+        conditions: condition names, e.g. ['_EGF_'] or ['EGF']; None auto-detects.
+        exclude_timepoints: timepoints never allowed to be the peak:FC, default ('full', 'starve'),
+            as in add_peak_timepoints.
+        nan_on_gap: if True (default), sites with a missing log2:FC in the gap_scope range get NaN.
+        gap_scope: 'series' (default) or 'window', see rule 3. Ignored when nan_on_gap is False.
+        verbose: if True, print how often each timepoint wins, how many sites were blanked by a
+            gap, and how many differ from peak:step.
+
+    Returns:
+        Copy of df with one {cell_line}_peak:rise_{condition} column per cell line and condition
+        (timepoint label as string, NaN where undefined).
+    """
+    if gap_scope not in ("series", "window"):
+        raise ValueError(f"gap_scope must be 'series' or 'window', got {gap_scope!r}")
+
+    fc_groups = _enumerate_data_columns(df,
+                                        "log2:FC",
+                                        cell_lines=cell_lines,
+                                        conditions=conditions,)
+    step_groups = _enumerate_data_columns(df,
+                                          "log2:step",
+                                          cell_lines=cell_lines,
+                                          conditions=conditions,)
+    if not fc_groups or not step_groups:
+        warnings.warn("add_peak_rise: no log2:FC or no log2:step columns found — nothing added.")
+        return df.copy()
+
+    rise_cols = {}
+    report = []
+
+    for cell_line, fc_conditions in fc_groups.items():
+        for condition, fc_cols in fc_conditions.items():
+            step_cols = step_groups.get(cell_line, {}).get(condition)
+            if not step_cols:
+                warnings.warn(f"add_peak_rise: no log2:step columns for '{cell_line}' / '{condition}' — skipped.")
+                continue
+
+            # Step timepoints are the stimulation series in order; the peak can only be one of them.
+            step_tps = list(step_cols.keys())
+            peak_tps = [tp for tp in fc_cols if tp not in exclude_timepoints and tp in step_cols]
+            if not peak_tps:
+                warnings.warn(f"add_peak_rise: no usable timepoints for '{cell_line}' / '{condition}' — skipped.")
+                continue
+
+            fc = df[[fc_cols[tp] for tp in peak_tps]].to_numpy(dtype=float)
+            steps = df[[step_cols[tp] for tp in step_tps]].to_numpy(dtype=float)
+            n_sites = len(df)
+
+            # peak:FC, same rule as add_peak_timepoints: largest |FC|, ties to the earliest.
+            fc_missing = np.isnan(fc)
+            no_peak = fc_missing.all(axis=1)
+            peak_idx = np.argmax(np.where(fc_missing, -np.inf, np.abs(fc)), axis=1)
+            peak_value = fc[np.arange(n_sites), peak_idx]
+            peak_sign = np.sign(peak_value)
+
+            # Position of each site's peak in the step series -> window mask (steps up to the peak).
+            peak_pos = np.array([step_tps.index(tp) for tp in peak_tps])[peak_idx]
+            positions = np.arange(len(step_tps))
+            in_window = positions[None, :] <= peak_pos[:, None]
+
+            step_missing = np.isnan(steps)
+            if gap_scope == "series":
+                has_gap = step_missing.any(axis=1)
+            else:
+                has_gap = (step_missing & in_window).any(axis=1)
+
+            # Same-direction steps inside the window; everything else can never win.
+            signed = steps * peak_sign[:, None]
+            candidate = in_window & ~step_missing & (signed > 0)
+            winner = np.argmax(np.where(candidate, signed, -np.inf), axis=1)
+            labels = np.array(step_tps, dtype=object)[winner]
+
+            undefined = no_peak | (peak_sign == 0) | ~candidate.any(axis=1)
+            blanked_by_gap = np.zeros(n_sites, dtype=bool)
+            if nan_on_gap:
+                blanked_by_gap = has_gap & ~undefined
+                undefined = undefined | has_gap
+            labels = np.where(undefined, None, labels)
+
+            rise_col = f"{cell_line}_peak:rise_{condition}"
+            rise_cols[rise_col] = pd.Series(labels, index=df.index, dtype=object)
+
+            # Diagnostics against the stored peak columns, when present.
+            stored_fc = f"{cell_line}_peak:FC_{condition}"
+            fc_mismatch = None
+            if stored_fc in df.columns:
+                recomputed = np.where(no_peak, None, np.array(peak_tps, dtype=object)[peak_idx])
+                stored = df[stored_fc].map(_timepoint_label)
+                fc_mismatch = int(sum(a != b for a, b in zip(recomputed, stored)))
+            stored_step = f"{cell_line}_peak:step_{condition}"
+            differs_from_step = None
+            if stored_step in df.columns:
+                step_vals = df[stored_step].map(_timepoint_label)
+                both = rise_cols[rise_col].notna() & step_vals.notna()
+                differs_from_step = (int((rise_cols[rise_col][both] != step_vals[both]).sum()), int(both.sum()))
+
+            report.append({"column": rise_col,
+                           "counts": rise_cols[rise_col].value_counts(),
+                           "n_missing": int(rise_cols[rise_col].isna().sum()),
+                           "n_gap": int(blanked_by_gap.sum()),
+                           "fc_mismatch": fc_mismatch,
+                           "differs_from_step": differs_from_step,
+                           "timepoints": step_tps,})
+
+    if verbose and report:
+        print(f"peak:rise — {len(rise_cols)} columns (nan_on_gap={nan_on_gap}, gap_scope='{gap_scope}'):")
+        for row in report:
+            counts = row["counts"]
+            shown = ", ".join(f"{tp}: {counts.get(tp, 0)}" for tp in row["timepoints"])
+            print(f"  {row['column']:<36} {shown} | NaN: {row['n_missing']} (of which gap: {row['n_gap']})")
+            if row["differs_from_step"] is not None:
+                n_diff, n_both = row["differs_from_step"]
+                print(f"      differs from stored peak:step in {n_diff} of {n_both} sites with both")
+            if row["fc_mismatch"]:
+                print(f"      ⚠ recomputed peak:FC disagrees with the stored column in {row['fc_mismatch']} sites")
+
+    out = df.drop(columns=[c for c in rise_cols if c in df.columns])
+    return pd.concat([out, pd.DataFrame(rise_cols, index=df.index)], axis=1)
 
 
 #----------------------
@@ -2088,8 +2403,16 @@ def merge_phosphoplus_info(df: pd.DataFrame,
 # Merging limma statistics
 #----------------------
 
+# Statistics columns written by the limma notebooks. The optional "vs<Line>" tag covers contrasts
+# against a reference cell line (proteome: `limmaFCvsWT`, `FDRvsWT`, `FFDRvsWT`, ...); without it
+# (before 2026-11-23) merge_limma_results treated those columns as identifiers and dropped them.
+_LIMMA_STAT_PATTERN = re.compile(
+    r"_log2:(limmaFC|pvalue|FDR|adjustedFDR|Fpvalue|FFDR|adjustedFFDR)(vs[A-Za-z0-9]+)?_|_n_cell_lines_tested_"
+)
+
+
 def merge_limma_results(df: pd.DataFrame,
-                        limma_path: str,
+                        limma_path,
                         key: str = "site",
                         verbose: bool = True) -> pd.DataFrame:
     """
@@ -2103,24 +2426,47 @@ def merge_limma_results(df: pd.DataFrame,
     test (those below its MIN_PLEX threshold, i.e. detected in too few TMT plexes to have a
     variance estimate) receive NaN rather than being dropped.
 
+    Only **statistics** columns are taken from the limma table (`log2:limmaFC`, `pvalue`,
+    `FDR`, `adjustedFDR`, `Fpvalue`, `FFDR`, `adjustedFFDR`, `n_cell_lines_tested`).
+    Any other non-key column it carries (e.g. `site` when joining on `peptide_index`) is an
+    identifier, and the dataset's own copy is kept. Before 2026-10-07 every non-key column
+    was treated as a statistic, so joining on `peptide_index` replaced the dataset's `site`
+    with limma's — NaN for every site limma did not test (27,264 of 71,087 rows in
+    `20261007_peptide_MS2quant_None_batchCorrected_complete.tsv`).
+
     Re-running the merge is safe: any limma column already present in df is removed first,
     so the join never produces _x / _y suffixed duplicates.
 
     Args:
         df: transformed dataset containing the key column.
-        limma_path: path to the {dataset}_limma_pvalues.tsv written by the R notebook.
+        limma_path: path to the {dataset}_limma_pvalues.tsv written by the R notebook, or
+            the limma table already loaded as a DataFrame (e.g. after deriving the key
+            column in memory, so the R output never has to be re-saved).
         key: column to join on, default 'site'.
         verbose: if True, print how many sites carry statistics after the merge.
 
     Returns:
         Copy of df with the limma columns appended. The original DataFrame is not modified.
     """
-    limma_df = pd.read_csv(limma_path, sep="\t", low_memory=False)
+    if isinstance(limma_path, pd.DataFrame):
+        limma_df = limma_path
+        limma_path = "<limma DataFrame>"
+    else:
+        limma_df = pd.read_csv(limma_path, sep="\t", low_memory=False)
 
     if key not in df.columns:
         raise KeyError(f"merge_limma_results: '{key}' not found in the dataset columns.")
     if key not in limma_df.columns:
         raise KeyError(f"merge_limma_results: '{key}' not found in '{limma_path}'.")
+
+    # Keep only the key + statistics columns: identifier columns of the limma table must
+    # never overwrite the dataset's own (see docstring).
+    id_cols = [col for col in limma_df.columns
+               if col != key and not _LIMMA_STAT_PATTERN.search(col)]
+    if id_cols:
+        if verbose:
+            print(f"  ignoring non-statistics column(s) of the limma table: {id_cols}")
+        limma_df = limma_df.drop(columns=id_cols)
 
     if limma_df[key].duplicated().any():
         raise ValueError(
@@ -2142,7 +2488,10 @@ def merge_limma_results(df: pd.DataFrame,
     result = result.merge(limma_df, on=key, how="left")
 
     if verbose:
-        matched = result[stat_cols[0]].notna().sum()
+        # A site counts as tested if it carries ANY statistic. Counting the first column only
+        # undercounts on diaPASEF, where each cell line is fitted separately and a single
+        # contrast is NA whenever that timepoint was never observed (27,096 vs 43,823 sites).
+        matched = result[stat_cols].notna().any(axis=1).sum()
         unmatched_in_limma = (~limma_df[key].isin(df[key])).sum()
         print(f"  merged {len(stat_cols)} limma columns from {limma_path}")
         print(f"  {matched} / {len(result)} sites carry statistics "
@@ -2159,3 +2508,317 @@ def merge_limma_results(df: pd.DataFrame,
 
 
 
+#----------------------
+# Merging SIGNOR kinase -> phosphosite annotations
+#----------------------
+
+_SIGNOR_RESIDUE = re.compile(r"(Ser|Thr|Tyr)\s*(\d+)")
+_SIGNOR_AA = {"Ser": "S", "Thr": "T", "Tyr": "Y"}
+_SITE_RESIDUES = re.compile(r"_((?:[STY]\d+)+)$")
+_ONE_RESIDUE = re.compile(r"[STY]\d+")
+SIGNOR_COLUMNS = ["signor_kinase", "signor_effect", "signor_site"]
+
+
+def load_signor_phosphorylations(path,
+                                 mechanisms: tuple = ("phosphorylation",),
+                                 kinase_column: str = "IDA",) -> pd.DataFrame:
+    """
+    Read the SIGNOR phosphorylation export and reduce it to one row per (substrate site, kinase).
+
+    ENTITYA is the enzyme, ENTITYB the substrate whose residue is modified. Rows are kept only
+    when ENTITYB is a UniProt protein (DATABASEB == 'UNIPROT') and RESIDUE names at least one
+    Ser/Thr/Tyr. Rows with an empty RESIDUE (the modified residue is not known) are skipped, as
+    are His residues. RESIDUE values such as 'Ser189; Ser283' or 'Tyr 132' are parsed into one row
+    per residue. The kinase is reported by its identifier IDA (UniProt accession, e.g. 'P28482')
+    by default; for a protein family or complex IDA is a SIGNOR id ('SIGNOR-PF25' = MEK1/2,
+    'SIGNOR-C17' = CyclinB/CDK1), not a UniProt accession.
+
+    Args:
+        path: path to the SIGNOR tsv (e.g. External_Data/Metadata/Signor/
+            human_phosphorylations_09_10_26_signor.tsv), or the table already loaded.
+        mechanisms: MECHANISM values to keep. The default keeps 'phosphorylation' only; the
+            export also holds 'dephosphorylation' rows, where ENTITYA is a phosphatase. Pass
+            ("phosphorylation", "dephosphorylation") to keep both.
+        kinase_column: SIGNOR column reported as signor_kinase: 'IDA' (default, the kinase's
+            UniProt / SIGNOR id) or 'ENTITYA' (its name, e.g. 'MAPK1').
+
+    Returns:
+        DataFrame with columns protein_Id (= IDB), residue (one-letter + position, e.g. 'S20',
+        the format of the dataset `site` key), signor_kinase (= kinase_column) and signor_effect
+        (= EFFECT), with exact duplicates (same site, kinase and effect from several papers)
+        removed.
+
+    """
+    signor = path if isinstance(path, pd.DataFrame) else pd.read_csv(path, sep="\t", dtype=str)
+    keep = (signor["MECHANISM"].isin(mechanisms)
+            & (signor["DATABASEB"] == "UNIPROT")
+            & signor["RESIDUE"].notna()
+            & (signor["RESIDUE"].str.strip() != ""))
+    if kinase_column not in ("IDA", "ENTITYA"):
+        raise ValueError("kinase_column must be 'IDA' or 'ENTITYA'")
+    signor = signor.loc[keep, ["IDB", "RESIDUE", kinase_column, "EFFECT"]].copy()
+    signor["residue"] = [[_SIGNOR_AA[aa] + pos for aa, pos in _SIGNOR_RESIDUE.findall(text)]
+                         for text in signor["RESIDUE"]]
+    signor = signor.explode("residue").dropna(subset=["residue"])
+    signor = signor.rename(columns={"IDB": "protein_Id",
+                                    kinase_column: "signor_kinase",
+                                    "EFFECT": "signor_effect",})
+    signor = signor[["protein_Id", "residue", "signor_kinase", "signor_effect"]]
+    return signor.drop_duplicates().reset_index(drop=True)
+
+
+def site_residues(df: pd.DataFrame,
+                  site_col: str = "site",
+                  protein_col: str = "protein_Id",) -> pd.DataFrame:
+    """
+    Parse every localized phospho-residue of every row from the composite `site` key.
+
+    TMT and diaPASEF share the key format
+    '{protein}_{start}_{end}_{n_mods}_{n_localized}[_{residues}]~{sequence}', e.g.
+    'P27361_198_207_2_2_T202Y204~IADPEHDHTGFLtEyVATR'. The trailing residue field lists the
+    localized S/T/Y positions and is absent when nothing was localized, so a non-localized row
+    yields no residue. When `site` is NaN the `peptide_index` column (the same key without
+    '~sequence') is used if present.
+
+    Args:
+        df: dataset carrying site_col and protein_col.
+        site_col: column holding the composite site key.
+        protein_col: column holding the UniProt accession.
+
+    Returns:
+        Long DataFrame with columns row (positional row number in df), protein_Id and residue
+        (e.g. 'T202'), one row per localized residue; rows of df without a localized residue
+        are absent.
+
+    """
+    key = df[site_col].astype("string").str.split("~").str[0]
+    if "peptide_index" in df.columns:
+        key = key.fillna(df["peptide_index"].astype("string"))
+    residue_field = key.str.extract(_SITE_RESIDUES, expand=False)
+    long = pd.DataFrame({"row": np.arange(len(df)),
+                         "protein_Id": df[protein_col].astype(str).to_numpy(),
+                         "residue": residue_field.str.findall(_ONE_RESIDUE).to_numpy(),})
+    long = long.explode("residue").dropna(subset=["residue"])
+    return long.reset_index(drop=True)
+
+
+def merge_signor_kinases(df: pd.DataFrame,
+                         signor,
+                         site_col: str = "site",
+                         protein_col: str = "protein_Id",
+                         mechanisms: tuple = ("phosphorylation",),
+                         kinase_column: str = "IDA",
+                         verbose: bool = True,) -> pd.DataFrame:
+    """
+    Annotate each phosphosite with the kinases SIGNOR reports for it.
+
+    Each localized residue of a row (protein accession + residue + position, parsed from the
+    `site` key by site_residues) is looked up in SIGNOR as ENTITYB / RESIDUE. A left join: no row
+    is added or removed, SIGNOR sites absent from the dataset are ignored, and a row with no
+    match (or with no localized residue) gets NaN in all three columns.
+
+    Columns added (any previous copies are replaced):
+        signor_kinase — IDA by default (UniProt id of the kinase phosphorylating the site; a SIGNOR
+                        id for a kinase family / complex), or ENTITYA with kinase_column='ENTITYA';
+        signor_effect — EFFECT of that phosphorylation on the substrate;
+        signor_site   — the residue that entry refers to.
+    A site can have several kinases, and a multi-site peptide several residues, so each column
+    holds ';'-separated lists that are ALIGNED entry by entry: the i-th kinase, i-th effect and
+    i-th residue belong together. Example for 'P27361_..._T202Y204~...':
+        signor_kinase 'Q02750;P36507;Q02750' / signor_site 'T202;T202;Y204'.
+    The same kinase can appear twice for one residue when SIGNOR records two different effects.
+
+    Args:
+        df: TMT or diaPASEF dataset carrying site_col and protein_col.
+        signor: path to the SIGNOR export, the raw table, or the output of
+            load_signor_phosphorylations.
+        site_col: column holding the composite site key.
+        protein_col: column holding the UniProt accession.
+        mechanisms: passed to load_signor_phosphorylations when signor is not already reduced.
+        kinase_column: passed to load_signor_phosphorylations ('IDA' or 'ENTITYA') when signor is
+            not already reduced.
+        verbose: print how many rows and residues were matched.
+
+    Returns:
+        Copy of df with signor_kinase, signor_effect and signor_site appended. The original
+        DataFrame is not modified.
+
+    """
+    if isinstance(signor, pd.DataFrame) and {"residue", "signor_kinase"}.issubset(signor.columns):
+        signor_sites = signor
+    else:
+        signor_sites = load_signor_phosphorylations(signor,
+                                                    mechanisms=mechanisms,
+                                                    kinase_column=kinase_column,)
+
+    result = df.drop(columns=[c for c in SIGNOR_COLUMNS if c in df.columns])
+    residues = site_residues(result,
+                             site_col=site_col,
+                             protein_col=protein_col,)
+    # Residue order inside a row follows the peptide (T202 before Y204), then the kinase name.
+    residues["_res_order"] = np.arange(len(residues))
+    hits = residues.merge(signor_sites, on=["protein_Id", "residue"], how="inner")
+    hits = hits.sort_values(["_res_order", "signor_kinase", "signor_effect"], kind="stable")
+
+    joined = hits.groupby("row").agg(signor_kinase=("signor_kinase", ";".join),
+                                     signor_effect=("signor_effect", ";".join),
+                                     signor_site=("residue", ";".join),)
+    for column in SIGNOR_COLUMNS:
+        values = np.full(len(result), np.nan, dtype=object)
+        values[joined.index.to_numpy()] = joined[column].to_numpy()
+        result[column] = values
+
+    if verbose:
+        n_rows = int(result["signor_kinase"].notna().sum())
+        n_res = hits[["protein_Id", "residue"]].drop_duplicates().shape[0]
+        n_res_total = residues[["protein_Id", "residue"]].drop_duplicates().shape[0]
+        print(f"  SIGNOR: {n_rows} / {len(result)} rows annotated "
+              f"({n_res} of {n_res_total} distinct localized residues have a SIGNOR kinase; "
+              f"{len(signor_sites)} SIGNOR site-kinase entries available)")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Proteome (protein-level diaPASEF) — column clean-up before the transformations
+# ---------------------------------------------------------------------------
+# Used by notebooks/01_preprocessing/Proteomics.ipynb. The renamed proteome table
+# has (1) samples that were injected twice under one name and (2) column names
+# without the treatment field; both must be fixed before dia_parse_groups() and
+# the dia_compute_* functions can read it.
+# ---------------------------------------------------------------------------
+
+def collapse_reinjections(df: pd.DataFrame,
+                          key: str = "protein_name",
+                          verbose: bool = True) -> pd.DataFrame:
+    """
+    Collapse columns that share one sample name into a single column.
+
+    Two cases are recognised as injections of the same sample:
+      - columns with exactly the same name (e.g. two raw files renamed to the same label in
+        memory), and
+      - names that differ only by the '.1', '.2', ... suffix pandas appends to duplicated
+        headers when a table is read from disk.
+    Exact copies are dropped, and the distinct injections are averaged (missing values
+    ignored, so a protein seen in only one injection keeps that value). Columns are handled by
+    position, so duplicated names do not make pandas return every copy twice.
+
+    Edited 2026-11-19: added the exact-duplicate-name case (renaming now happens in memory, before
+    the table is written).
+
+    Args:
+        df: DataFrame with one identifier column and one column per injection.
+        key: name of the identifier column, left untouched.
+        verbose: if True, print one line per collapsed sample.
+
+    Returns:
+        DataFrame with one column per sample, in the original column order.
+
+    """
+    positions = {}
+    for position, col in enumerate(df.columns):
+        if col == key:
+            continue
+        positions.setdefault(re.sub(r"\.\d+$", "", col), []).append(position)
+    collapsed = {key: df[key]}
+    for base, cols in positions.items():
+        if len(cols) == 1:
+            collapsed[base] = df.iloc[:, cols[0]]
+            continue
+        injections = df.iloc[:, cols]
+        injections.columns = range(len(cols))
+        distinct = injections.T.drop_duplicates().T
+        collapsed[base] = distinct.mean(axis=1,
+                                        skipna=True,)
+        if verbose:
+            print(f"{base}: {len(cols)} columns, {distinct.shape[1]} distinct injections "
+                  f"-> 1 column (mean)")
+    return pd.DataFrame(collapsed,
+                        index=df.index,)
+
+
+def rename_to_convention(df: pd.DataFrame,
+                         treatment: str = "EGF",
+                         key: str = "protein_name") -> pd.DataFrame:
+    """
+    Rename the sample columns to {CellLine}_{DataType}_{Treatment}_{TimePoint}_{Replicate}.
+
+    Inserts the treatment field and strips the 'min' suffix of the timepoint, e.g.
+    'WT_raw:abs_15min_r1' -> 'WT_raw:abs_EGF_15_r1', 'WT_raw:abs_starve_r1' ->
+    'WT_raw:abs_EGF_starve_r1'.
+
+    Args:
+        df: DataFrame whose sample columns are named
+            {CellLine}_{DataType}_{TimePoint}_{Replicate}.
+        treatment: treatment label to insert, default 'EGF'.
+        key: name of the identifier column, left untouched.
+
+    Returns:
+        Copy of df with the sample columns renamed.
+
+    """
+    rename = {}
+    for col in df.columns:
+        if col == key:
+            continue
+        cell_line, data_type, timepoint, replicate = col.split("_")
+        timepoint = timepoint.removesuffix("min")
+        rename[col] = f"{cell_line}_{data_type}_{treatment}_{timepoint}_{replicate}"
+    return df.rename(columns=rename,)
+
+
+def run_diapasef_full_chain(df: pd.DataFrame,
+                            cell_lines: list,
+                            condition: str = "EGF",
+                            verbose: bool = False,) -> pd.DataFrame:
+    """
+    The complete diaPASEF transformation chain used for the corrected tables (2026-11-25).
+
+    run_diapasef_transformations -> dia_log2_step_size -> dia_compute_wt_fold_change (vs WT starve)
+    -> dia_compute_full_fold_change -> add_peak_timepoints -> add_peak_rise (nan_on_gap=True,
+    gap_scope="series"), with the same settings as `LFQ_diaPASEF.ipynb`.
+
+    Args:
+        df: DataFrame with linear `raw:abs` replicate columns of every cell line.
+        cell_lines: Exact cell-line fields, e.g. the 8 diaPASEF lines.
+        condition: Treatment token without underscores (default "EGF").
+        verbose: Passed to every step.
+
+    Returns:
+        The transformed DataFrame (input columns plus all derived columns).
+    """
+    out = run_diapasef_transformations(df,
+                                       cell_lines=list(cell_lines),
+                                       conditions=[f"_{condition}_"],
+                                       data_type="raw:abs",
+                                       min_reps=1,
+                                       reference="starve",
+                                       verbose=verbose,)
+    out = dia_log2_step_size(out,
+                             cell_lines=list(cell_lines),
+                             conditions=[condition],
+                             baseline="starve",
+                             exclude_full=True,
+                             verbose=verbose,)
+    out = dia_compute_wt_fold_change(out,
+                                     cell_lines=list(cell_lines),
+                                     conditions=[condition],
+                                     reference_cell_line="WT",
+                                     reference="starve",
+                                     verbose=verbose,)
+    out = dia_compute_full_fold_change(out,
+                                       cell_lines=list(cell_lines),
+                                       conditions=[condition],
+                                       reference="full",
+                                       verbose=verbose,)
+    out = add_peak_timepoints(out,
+                              cell_lines=list(cell_lines),
+                              conditions=[condition],
+                              verbose=verbose,)
+    out = add_peak_rise(out,
+                        cell_lines=list(cell_lines),
+                        conditions=[condition],
+                        exclude_timepoints=("full", "starve",),
+                        nan_on_gap=True,
+                        gap_scope="series",
+                        verbose=verbose,)
+    return out

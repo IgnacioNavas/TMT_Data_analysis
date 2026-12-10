@@ -185,7 +185,7 @@ def tslearn_clustering_KMeans(df_to_cluster: object,
                                                      metric=metric,
                                                      max_iter_barycenter=1000,
                                                      verbose=verbose,
-                                                     random_state=random_state).fit_transform(multivariate_df)
+                                                     random_state=random_state).fit_transform(multivariate_df) #replaced fit_transform with transform
             return df_to_cluster, clustering, multivariate_df, barycenters_distances
         else:
             return df_to_cluster, clustering, multivariate_df
@@ -1090,3 +1090,340 @@ def consensus_stability(df,
             "consensus_matrix": consensus_matrix,
             "labels_per_run": full_labels,}
 
+
+
+# =============================================================================
+# Fuzzy c-means (2026-10-14) — used by notebooks/03_clustering/Fuzzy_cmeans_clustering.ipynb
+# =============================================================================
+#
+# Fuzzy c-means (Bezdek 1981) minimises J_m = sum_i sum_k u_ik^m ||x_i - v_k||^2 subject to
+# sum_k u_ik = 1. Every site gets a membership in every cluster instead of a single label, which
+# suits this data: the response space was measured to be a CONTINUUM (clustering_method_decision.md
+# §5), so a site between two prototypes should be scored as in-between, not forced to one side.
+# The fuzzifier m > 1 sets how soft the partition is (m -> 1 is k-means; large m -> every
+# membership 1/c). Implemented in numpy because scikit-fuzzy is not installed in the env.
+
+
+def estimate_fuzzifier(n_samples: int,
+                       n_dims: int,) -> float:
+    """
+    Data-driven fuzzifier m, from Schwämmle & Jensen (2010), Bioinformatics 26(22):2841-2848.
+
+    The default m = 2 is too large for low-dimensional, noisy profiles: random data then still
+    produce non-uniform memberships, i.e. fuzzy clusters in noise. The formula gives the
+    smallest m at which a structureless data set of this size and dimension yields uniform
+    memberships (the same estimate as Mfuzz's mestimate()).
+
+    Args:
+      n_samples: Number of sites N.
+      n_dims: Number of features D (timepoints clustered).
+
+    Returns:
+      The estimated fuzzifier m.
+    """
+    n, d = float(n_samples), float(n_dims)
+    return 1.0 + (1418.0 / n + 22.05) * d ** -2 + (12.33 / n + 0.243) * d ** (-0.0406 * np.log(n) - 0.1134)
+
+
+def fcm_membership(X: np.ndarray,
+                   centers: np.ndarray,
+                   m: float = 2.0,) -> np.ndarray:
+    """
+    Fuzzy memberships of points to fixed centres (the FCM membership update).
+
+    u_ik = 1 / sum_j (d_ik / d_ij)^(2/(m-1)). A point sitting exactly on a centre gets
+    membership 1 there.
+
+    Args:
+      X: Data matrix, n_samples x n_features.
+      centers: Cluster centres, n_clusters x n_features.
+      m: Fuzzifier (> 1).
+
+    Returns:
+      Membership matrix n_samples x n_clusters, rows summing to 1.
+    """
+    from scipy.spatial.distance import cdist
+
+    sq = np.fmax(cdist(X, centers, metric="sqeuclidean"), 1e-12)
+    inv = sq ** (-1.0 / (m - 1.0))
+    return inv / inv.sum(axis=1, keepdims=True)
+
+
+def fuzzy_cmeans(X: np.ndarray,
+                 n_clusters: int,
+                 m: float = 2.0,
+                 max_iter: int = 500,
+                 tol: float = 1e-5,
+                 n_init: int = 10,
+                 random_state: int = 0,) -> dict:
+    """
+    Fuzzy c-means clustering with several k-means++ initialisations; the best objective wins.
+
+    Args:
+      X: Data matrix, n_samples x n_features (no NaN).
+      n_clusters: Number of clusters c.
+      m: Fuzzifier (> 1); see estimate_fuzzifier.
+      max_iter: Maximum iterations per initialisation.
+      tol: Stop when the largest membership change is below this.
+      n_init: Number of initialisations.
+      random_state: Seed for the initialisations.
+
+    Returns:
+      Dict with 'centers' (c x d), 'membership' (n x c), 'labels' (argmax membership, n),
+      'objective' (J_m of the best run), 'n_iter', 'converged', 'm'.
+    """
+    from scipy.spatial.distance import cdist
+    from sklearn.cluster import kmeans_plusplus
+
+    X = np.asarray(X, dtype=float)
+    if np.isnan(X).any():
+        raise ValueError("X contains NaN; drop or impute incomplete profiles first.")
+    rng = np.random.default_rng(random_state)
+    best = None
+    for _ in range(n_init):
+        centers, _ = kmeans_plusplus(X, n_clusters, random_state=int(rng.integers(2**31 - 1)))
+        u = fcm_membership(X, centers, m)
+        converged = False
+        for iteration in range(1, max_iter + 1):
+            um = u ** m
+            centers = (um.T @ X) / um.sum(axis=0)[:, None]
+            u_new = fcm_membership(X, centers, m)
+            delta = np.abs(u_new - u).max()
+            u = u_new
+            if delta < tol:
+                converged = True
+                break
+        objective = float(((u ** m) * cdist(X, centers, metric="sqeuclidean")).sum())
+        if best is None or objective < best["objective"]:
+            best = {"centers": centers, "membership": u, "labels": u.argmax(axis=1),
+                    "objective": objective, "n_iter": iteration, "converged": converged, "m": m}
+    return best
+
+
+def order_fuzzy_clusters(result: dict,) -> dict:
+    """
+    Renumber clusters by response shape so plots read in a stable order: by the timepoint of the
+    centre's largest |value| (early first), then by the sign of that value (up before down),
+    then by amplitude (largest first).
+
+    Args:
+      result: Output of fuzzy_cmeans (centre columns in temporal order).
+
+    Returns:
+      New dict with centers, membership columns and labels permuted; labels run 0..c-1.
+    """
+    centers = result["centers"]
+    peak = np.abs(centers).argmax(axis=1)
+    value = centers[np.arange(len(centers)), peak]
+    order = sorted(range(len(centers)), key=lambda k: (peak[k], value[k] < 0, -abs(value[k])))
+    out = dict(result)
+    out["centers"] = centers[order]
+    out["membership"] = result["membership"][:, order]
+    out["labels"] = out["membership"].argmax(axis=1)
+    return out
+
+
+def fuzzy_validity_indices(X: np.ndarray,
+                           membership: np.ndarray,
+                           centers: np.ndarray,
+                           m: float = 2.0,
+                           silhouette_sample: int = 4000,
+                           core_threshold: float = 0.5,
+                           random_state: int = 0,) -> dict:
+    """
+    Partition-quality indices for a fuzzy partition.
+
+    | index | range | better | reads as |
+    |---|---|---|---|
+    | partition coefficient PC = mean sum_k u^2 | [1/c, 1] | high | how crisp the memberships are |
+    | normalised PC = (c PC - 1)/(c - 1) | [0, 1] | high | PC with the 1/c floor removed, comparable across c |
+    | normalised partition entropy | [0, 1] | low | uncertainty of the memberships |
+    | Xie-Beni = sum u^m d^2 / (n min_{j!=k} ||v_j - v_k||^2) | > 0 | low | compactness / separation |
+    | silhouette (crisp labels) | [-1, 1] | high | geometric separation of the argmax partition |
+    | fuzzy silhouette (Campello & Hruschka 2006) | [-1, 1] | high | silhouette weighted by (u_1st - u_2nd): confident sites count more |
+    | mean max membership, core fraction | [0, 1] | high | share of sites clearly in one cluster |
+
+    PC and entropy fall monotonically with c by construction, so compare them against a
+    structureless null of the same c (fcm_kscan), never across c on their own.
+
+    Args:
+      X: Data matrix the partition was fitted on.
+      membership: n x c memberships.
+      centers: c x d centres.
+      m: Fuzzifier used.
+      silhouette_sample: Silhouettes are O(n^2); computed on this many random sites (None = all).
+      core_threshold: A site is 'core' when its largest membership is >= this.
+      random_state: Seed for the silhouette subsample.
+
+    Returns:
+      Dict of the indices above plus 'n_clusters'.
+    """
+    from scipy.spatial.distance import cdist, pdist
+    from sklearn.metrics import silhouette_samples
+
+    n, c = membership.shape
+    pc = float((membership ** 2).sum(axis=1).mean())
+    entropy = float(-(membership * np.log(np.fmax(membership, 1e-12))).sum(axis=1).mean())
+    sq = cdist(X, centers, metric="sqeuclidean")
+    separation = float(pdist(centers, metric="sqeuclidean").min()) if c > 1 else np.nan
+    xie_beni = float(((membership ** m) * sq).sum() / (n * separation)) if c > 1 else np.nan
+
+    labels = membership.argmax(axis=1)
+    rng = np.random.default_rng(random_state)
+    idx = np.arange(n) if silhouette_sample is None or n <= silhouette_sample else rng.choice(n, silhouette_sample, replace=False)
+    sil, fuzzy_sil = np.nan, np.nan
+    if len(np.unique(labels[idx])) > 1:
+        s = silhouette_samples(X[idx], labels[idx])
+        top2 = np.sort(membership[idx], axis=1)[:, -2:]
+        weight = top2[:, 1] - top2[:, 0]
+        sil = float(s.mean())
+        fuzzy_sil = float((weight * s).sum() / weight.sum()) if weight.sum() > 0 else np.nan
+    max_u = membership.max(axis=1)
+    return {"n_clusters": c,
+            "partition_coefficient": pc,
+            "normalised_pc": (c * pc - 1) / (c - 1) if c > 1 else np.nan,
+            "normalised_entropy": entropy / np.log(c) if c > 1 else np.nan,
+            "xie_beni": xie_beni,
+            "silhouette": sil,
+            "fuzzy_silhouette": fuzzy_sil,
+            "mean_max_membership": float(max_u.mean()),
+            "core_fraction": float((max_u >= core_threshold).mean()),}
+
+
+def gaussian_null_data(X: np.ndarray,
+                       random_state: int = 0,) -> np.ndarray:
+    """
+    Structureless null with the same mean and covariance as X (a single Gaussian).
+
+    It keeps everything a clustering index can be fooled by (dimension, scale, correlation
+    between timepoints) and removes only the grouping, so index(data) - index(null) is the part
+    of the score that reflects actual cluster structure.
+
+    Args:
+      X: Data matrix.
+      random_state: Seed.
+
+    Returns:
+      Array of the same shape as X.
+    """
+    rng = np.random.default_rng(random_state)
+    return rng.multivariate_normal(X.mean(axis=0), np.cov(X, rowvar=False), size=X.shape[0])
+
+
+def fcm_kscan(X: np.ndarray,
+              ks,
+              m: float = 2.0,
+              n_init: int = 5,
+              n_seeds: int = 5,
+              null: bool = True,
+              silhouette_sample: int = 4000,
+              random_state: int = 0,) -> pd.DataFrame:
+    """
+    Scan the number of clusters: validity indices, seed stability and a structureless null.
+
+    Args:
+      X: Data matrix.
+      ks: Iterable of cluster numbers.
+      m: Fuzzifier.
+      n_init: Initialisations per fit.
+      n_seeds: Independent fits per k for the stability estimate (mean pairwise ARI of the
+        argmax labels; 1.0 = every seed finds the same partition).
+      null: Also fit the Gaussian null (gaussian_null_data) at every k; its indices are added
+        with a 'null_' prefix.
+      silhouette_sample: Passed to fuzzy_validity_indices.
+      random_state: Base seed.
+
+    Returns:
+      DataFrame, one row per k: the indices of fuzzy_validity_indices, 'objective',
+      'stability_ari', and the null_ columns when null=True.
+    """
+    from itertools import combinations
+    from sklearn.metrics import adjusted_rand_score
+
+    X_null = gaussian_null_data(X, random_state) if null else None
+    rows = []
+    for k in ks:
+        fits = [fuzzy_cmeans(X, k, m=m, n_init=n_init, random_state=random_state + s) for s in range(n_seeds)]
+        best = min(fits, key=lambda f: f["objective"])
+        row = fuzzy_validity_indices(X, best["membership"], best["centers"], m,
+                                     silhouette_sample=silhouette_sample, random_state=random_state)
+        row["objective"] = best["objective"]
+        aris = [adjusted_rand_score(a["labels"], b["labels"]) for a, b in combinations(fits, 2)]
+        row["stability_ari"] = float(np.mean(aris)) if aris else np.nan
+        if null:
+            fit = fuzzy_cmeans(X_null, k, m=m, n_init=n_init, random_state=random_state)
+            for key, value in fuzzy_validity_indices(X_null, fit["membership"], fit["centers"], m,
+                                                     silhouette_sample=silhouette_sample,
+                                                     random_state=random_state).items():
+                if key != "n_clusters":
+                    row[f"null_{key}"] = value
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("n_clusters")
+
+
+def fcm_kscan_excess(scan: pd.DataFrame,
+                     indices=("normalised_pc", "fuzzy_silhouette", "silhouette", "core_fraction"),) -> pd.DataFrame:
+    """
+    Data minus structureless null, per index and k: the part of each score due to cluster structure.
+
+    Every index here improves for ANY data as the partition adapts to it, and PC / entropy move
+    monotonically with c. The excess over a covariance-matched Gaussian is what distinguishes
+    "these clusters exist" from "the algorithm cut a continuum".
+
+    Args:
+      scan: Output of fcm_kscan with null=True.
+      indices: Indices to report (higher = better for all of these).
+
+    Returns:
+      DataFrame indexed by k with one '<index>_excess' column per index.
+    """
+    return pd.DataFrame({f"{i}_excess": scan[i] - scan[f"null_{i}"] for i in indices if f"null_{i}" in scan.columns})
+
+
+def fcm_subsample_stability(X: np.ndarray,
+                            reference: dict,
+                            frac: float = 0.8,
+                            n_rep: int = 20,
+                            n_init: int = 5,
+                            random_state: int = 0,) -> dict:
+    """
+    Subsampling stability of a fuzzy partition: refit on random subsets, map every site with the
+    refitted centres, and compare with the reference partition.
+
+    Two readouts: the ARI of the argmax labels per repetition (whole partition), and the
+    clusterwise Jaccard of Hennig (2007) — for each reference cluster, the best Jaccard overlap
+    with any refitted cluster, averaged over repetitions. Rule of thumb from Hennig: < 0.5
+    dissolved, 0.6-0.75 pattern but uncertain membership, > 0.85 highly stable.
+
+    Args:
+      X: Data matrix.
+      reference: The fuzzy_cmeans result being assessed.
+      frac: Fraction of sites in each subsample.
+      n_rep: Number of repetitions.
+      n_init: Initialisations per refit.
+      random_state: Seed.
+
+    Returns:
+      Dict with 'ari' (array, one per repetition) and 'cluster_jaccard' (DataFrame indexed by
+      reference cluster: mean, min, max Jaccard).
+    """
+    from sklearn.metrics import adjusted_rand_score
+
+    rng = np.random.default_rng(random_state)
+    k = reference["centers"].shape[0]
+    ref = reference["labels"]
+    aris, jaccards = [], []
+    for rep in range(n_rep):
+        idx = rng.choice(len(X), int(frac * len(X)), replace=False)
+        fit = fuzzy_cmeans(X[idx], k, m=reference["m"], n_init=n_init, random_state=random_state + rep + 1)
+        labels = fcm_membership(X, fit["centers"], reference["m"]).argmax(axis=1)
+        aris.append(adjusted_rand_score(ref, labels))
+        row = []
+        for cluster in range(k):
+            a = ref == cluster
+            row.append(max(((a & (labels == j)).sum() / max((a | (labels == j)).sum(), 1)) for j in range(k)))
+        jaccards.append(row)
+    jaccards = np.array(jaccards)
+    table = pd.DataFrame({"mean": jaccards.mean(axis=0), "min": jaccards.min(axis=0), "max": jaccards.max(axis=0)},
+                         index=pd.Index(range(k), name="cluster"))
+    return {"ari": np.array(aris), "cluster_jaccard": table}

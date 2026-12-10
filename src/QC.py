@@ -110,6 +110,117 @@ def missing_values_per_sample(df,
     return fig, ax
 
 
+def missingness_heatmap(df,
+                        cell_lines,
+                        condition="_EGF_",
+                        data_type="raw:abs",
+                        missing_value=0.0,
+                        annotate=True,
+                        cmap="Reds",
+                        vmax=100.0,
+                        figsize=None,
+                        title="Missing values per run (% of sites)",
+                        ax=None,
+                        ):
+    """
+    Heatmap of the percentage of missing sites in every run: cell lines x (timepoint, replicate).
+
+    Rows are the cell lines in the order given. Columns are grouped by timepoint in experimental
+    order (full, starve, then the timepoints numerically) and, within a timepoint, by replicate;
+    thin vertical lines separate the timepoints, whose labels are written above the columns.
+    A value counts as missing when it is NaN or equal to `missing_value`. A run that does not
+    exist for a cell line (e.g. MIX outside starve) is drawn grey; a run that exists but is
+    empty (an excluded run) is 100% missing.
+
+    Args:
+        df: DataFrame following the project naming convention.
+        cell_lines: exact cell-line fields to show, in row order (e.g. the 8 lines plus "MIX").
+        condition: condition token, with or without underscores (default "_EGF_").
+        data_type: data type of the per-replicate columns (default "raw:abs").
+        missing_value: value treated as undetected (default 0.0); NaN is always missing.
+        annotate: write the percentage in every cell (default True).
+        cmap: matplotlib colormap name (default "Reds": white = complete, dark = missing).
+            A diverging map such as "bwr" with vmax=100 gives blue = 0%, white = 50%, red = 100%.
+            Annotation text is black or white depending on the luminance of each cell.
+        vmax: upper end of the colour scale in % (default 100); lower it to see small
+            differences between good runs.
+        figsize: (width, height); auto-sized if None.
+        title: figure title.
+        ax: optional existing Axes.
+
+    Returns:
+        (fig, ax, table): table is a DataFrame of % missing, rows = cell lines, columns =
+        MultiIndex (timepoint, replicate); NaN where the run does not exist.
+    """
+    condition = condition.strip("_",)
+    cols = ColumnSpec.select(df,
+                             cell_lines=list(cell_lines),
+                             data_type=data_type,
+                             conditions=[f"_{condition}_"],)
+    runs = {}
+    for col in cols:
+        parts = col.split("_",)
+        if len(parts,) == 5 and parts[0] in cell_lines and parts[2] == condition and _is_replicate_col(col):
+            runs[(parts[0], parts[3], parts[4],)] = col
+    if not runs:
+        raise ValueError(f"No replicate columns for {cell_lines} / {condition} / {data_type!r}.")
+
+    timepoints = _order_timepoints([tp for _, tp, _ in runs],)
+    replicates = sorted({rep for _, _, rep in runs}, key=lambda r: int(r.lstrip("r",)),)
+    columns = pd.MultiIndex.from_tuples([(tp, rep,) for tp in timepoints for rep in replicates
+                                         if any((cl, tp, rep,) in runs for cl in cell_lines)],
+                                        names=["timepoint", "replicate"],)
+    table = pd.DataFrame(np.nan, index=list(cell_lines), columns=columns,)
+    for (cl, tp, rep), col in runs.items():
+        values = df[col]
+        table.loc[cl, (tp, rep,)] = 100.0 * float((values.isna() | (values == missing_value)).mean())
+
+    n_rows, n_cols = table.shape
+    if figsize is None:
+        figsize = (max(8, 0.42 * n_cols + 2), max(2.5, 0.45 * n_rows + 1.5))
+    create_fig = ax is None
+    if create_fig:
+        fig, ax = plt.subplots(figsize=figsize,)
+    else:
+        fig = ax.get_figure()
+
+    colormap = plt.get_cmap(cmap,).copy()
+    colormap.set_bad("lightgrey",)
+    image = ax.imshow(np.ma.masked_invalid(table.to_numpy(dtype=float,),), aspect="auto",
+                      cmap=colormap, vmin=0, vmax=vmax, interpolation="nearest",)
+    if annotate:
+        for i in range(n_rows):
+            for j in range(n_cols):
+                value = table.iat[i, j]
+                if np.isfinite(value):
+                    # text colour from the luminance of the cell colour, so it stays readable
+                    # with any colormap (dark at both ends of a diverging map such as "bwr")
+                    red, green, blue, _ = colormap(image.norm(value,),)
+                    dark = (0.299 * red + 0.587 * green + 0.114 * blue) < 0.5
+                    ax.text(j, i, f"{value:.0f}", ha="center", va="center", fontsize=7,
+                            color="white" if dark else "black",)
+
+    ax.set_yticks(range(n_rows,))
+    ax.set_yticklabels(table.index,)
+    ax.set_xticks(range(n_cols,))
+    ax.set_xticklabels([rep for _, rep in table.columns], fontsize=7,)
+    tp_of_col = [tp for tp, _ in table.columns]
+    group_starts = [j for j in range(n_cols) if j == 0 or tp_of_col[j] != tp_of_col[j - 1]]
+    for j in group_starts[1:]:
+        ax.axvline(j - 0.5, color="black", lw=1.2,)
+    for k, start in enumerate(group_starts):
+        end = group_starts[k + 1] if k + 1 < len(group_starts) else n_cols
+        ax.text((start + end - 1) / 2, -0.75, tp_of_col[start], ha="center", va="bottom",
+                fontsize=9, weight="bold",)
+    ax.set_xlabel("replicate (grouped by timepoint)")
+    ax.set_title(title, pad=22,)
+    fig.colorbar(image, ax=ax, label="% sites missing", fraction=0.03, pad=0.01,)
+
+    if create_fig:
+        fig.tight_layout()
+    return fig, ax, table
+
+
 def peptide_count_per_sample(df,
                              cell_lines=None,
                              conditions=None,
@@ -1559,6 +1670,12 @@ def pca_plot_interactive(
     symbol_by="stimulation",
     figsize=(1000, 800),
     title="PCA of replicate samples",
+    scale=True,
+    drop_duplicate_columns=False,
+    sample_info=None,
+    color_discrete_map=None,
+    min_observed=2,
+    marker_size=12,
 ):
     """
     Interactive Plotly PCA scatter plot of replicate samples.
@@ -1584,8 +1701,15 @@ def pca_plot_interactive(
         conditions: list of condition substrings, e.g. ["_EGF_", "_INS_", "_EGFnINS_"].
         data_type: data-type string for replicate columns, default "raw:abs".
         n_components: number of PCs to compute (default 10); only PC1/PC2 are plotted.
-        impute: if True run impute_missing_replicates() before PCA (default True).
-        impute_method: "mean" or "median", passed to impute_missing_replicates().
+        impute: if True impute before PCA (default True). Sites still missing in any sample
+            afterwards are dropped.
+        impute_method: "mean" or "median" — passed to impute_missing_replicates(), which fills a
+            missing replicate from the other replicates of the same timepoint group (sites missing
+            in a whole group stay missing and are dropped; it also makes replicates look tighter
+            than they are); "site_mean" — fills every missing value with the site's mean over all
+            selected samples, so every site seen in >= 2 samples is kept and a missing value adds
+            nothing to the site's variance (same scheme as tmt_batch_correction.sample_pca with
+            sites="all").
         color_by: "condition" (default) — colour by condition×timepoint group;
                   "cell_line" — colour by cell-line prefix.
         symbol_by: what the marker shape encodes:
@@ -1594,11 +1718,28 @@ def pca_plot_interactive(
                    "condition" — one marker per condition×timepoint group.
         figsize: (width, height) in pixels for the Plotly figure.
         title: figure title.
+        scale: if True (default) every site is scaled to unit variance (StandardScaler), so all
+            sites weigh the same; if False sites are only centred, so sites that vary more weigh
+            more (same as tmt_batch_correction.sample_pca).
+        drop_duplicate_columns: if True, a sample column identical to an earlier one is dropped
+            (default False). In TMT tables full/starve are one physical channel stored once per
+            condition; without this they enter the PCA three times. The first copy (e.g. EGF_full)
+            is kept and labels the point.
+        sample_info: optional DataFrame indexed by sample column name (e.g. a sample sheet with
+            batch, injection_order). Its columns are added to pca_df and to the hover, and
+            color_by / symbol_by may name any of them (e.g. color_by="batch").
+        color_discrete_map: optional {level: colour} passed to plotly for the colour groups.
+        min_observed: with impute_method="site_mean", minimum number of samples a site must be
+            quantified in to be kept (default 2).
+        marker_size: marker diameter in pixels (default 12).
+
+    Samples whose column is entirely missing (e.g. an excluded run) are left out.
 
     Returns:
         fig_scatter: Plotly Figure — PC1 vs PC2 scatter.
         fig_variance: Plotly Figure — variance explained bar chart.
-        pca_df: DataFrame with PC coordinates and sample metadata.
+        pca_df: DataFrame with PC coordinates and sample metadata; .attrs["n_sites"] holds the
+            number of sites used.
     """
     if cell_lines is None:
         cell_lines = []
@@ -1612,17 +1753,32 @@ def pca_plot_interactive(
     if not cols:
         raise ValueError(f"No replicate columns found for data_type={data_type!r}")
 
+    if drop_duplicate_columns:
+        # identical columns (NaN == NaN counted as equal) are copies of one physical sample
+        unique_cols = []
+        for col in cols:
+            if not any(df[col].equals(df[kept]) for kept in unique_cols):
+                unique_cols.append(col)
+        cols = unique_cols
+
     # --- Optional imputation ---
-    if impute:
+    if impute and impute_method in ("mean", "median"):
         df = impute_missing_replicates(df, cell_lines=cell_lines, conditions=conditions,
                                        data_type=data_type, method=impute_method)
 
-    # --- Build (samples × sites) matrix; drop sites still fully missing ---
+    # --- Build (samples × sites) matrix ---
     mat = df[cols].replace(0, np.nan).T      # rows = samples, columns = sites
-    mat = mat.dropna(axis=1)                 # drop sites missing in any sample
+    mat = mat.loc[mat.notna().any(axis=1)]   # an all-missing sample (excluded run) would empty the matrix
+    if impute and impute_method == "site_mean":
+        mat = mat.loc[:, mat.notna().sum(axis=0) >= min_observed]
+        mat = mat.fillna(mat.mean(axis=0))  # each site's missing samples -> its own mean
+    elif impute and impute_method not in ("mean", "median"):
+        raise ValueError(f"impute_method must be 'mean', 'median' or 'site_mean', got {impute_method!r}")
+    mat = mat.dropna(axis=1)                 # drop sites still missing in any sample
 
-    # --- StandardScaler + PCA ---
-    X_scaled = StandardScaler().fit_transform(mat.values)
+    # --- (optional) scaling + PCA ---
+    X_scaled = (StandardScaler().fit_transform(mat.values) if scale
+                else mat.values - mat.values.mean(axis=0))
     n_comp = min(n_components, mat.shape[0], mat.shape[1])
     pca = PCA(n_components=n_comp, random_state=0)
     coords = pca.fit_transform(X_scaled)
@@ -1633,6 +1789,7 @@ def pca_plot_interactive(
         columns=[f"PC{i + 1}" for i in range(n_comp)],
     )
     pca_df["sample"] = mat.index.tolist()
+    pca_df.attrs["n_sites"] = int(mat.shape[1])
 
     # Derive condition label: strip replicate suffix, drop CellLine + DataType prefix
     def _cond_label(col):
@@ -1657,6 +1814,12 @@ def pca_plot_interactive(
     pca_df["condition"] = pca_df["sample"].apply(_cond_label)
     pca_df["timepoint"] = pca_df["sample"].apply(_timepoint_label)
 
+    extra_cols = []
+    if sample_info is not None:
+        extra_cols = [c for c in sample_info.columns if c not in pca_df.columns]
+        pca_df = pca_df.join(sample_info[extra_cols], on="sample")
+        pca_df.attrs["n_sites"] = int(mat.shape[1])   # join() does not carry attrs over
+
     if color_by == "cell_line":
         def _cell_label(col):
             for cell in cell_lines:
@@ -1664,6 +1827,8 @@ def pca_plot_interactive(
                     return cell
             return "unknown"
         pca_df["color_group"] = pca_df["sample"].apply(_cell_label)
+    elif color_by in extra_cols:
+        pca_df["color_group"] = pca_df[color_by].astype(str)
     else:
         pca_df["color_group"] = pca_df["condition"]
 
@@ -1672,6 +1837,8 @@ def pca_plot_interactive(
         pca_df["symbol"] = pca_df["timepoint"]
     elif symbol_by == "condition":
         pca_df["symbol"] = pca_df["condition"]
+    elif symbol_by in extra_cols:
+        pca_df["symbol"] = pca_df[symbol_by].astype(str)
     else:  # "stimulation" (default)
         pca_df["symbol"] = pca_df["condition"].apply(_stimulation_symbol)
 
@@ -1685,7 +1852,8 @@ def pca_plot_interactive(
         hover_name="sample",
         hover_data={"condition": True, "timepoint": True,
                     "PC1": ":.2f", "PC2": ":.2f",
-                    "color_group": False, "symbol": False},
+                    "color_group": False, "symbol": False,
+                    **{c: True for c in extra_cols}},
         title=title,
         labels={
             "PC1": f"PC1 ({var_pct[0]:.1f}% var)",
@@ -1693,9 +1861,10 @@ def pca_plot_interactive(
             "color_group": color_by,
             "symbol": symbol_by,
         },
+        color_discrete_map=color_discrete_map,
         width=figsize[0], height=figsize[1],
     )
-    fig_scatter.update_traces(marker=dict(size=12, line=dict(width=1.2, color="DarkSlateGrey")))
+    fig_scatter.update_traces(marker=dict(size=marker_size, line=dict(width=1.2, color="DarkSlateGrey")))
     fig_scatter.update_layout(plot_bgcolor="white", paper_bgcolor="white")
 
     # --- Variance explained bar chart ---
@@ -1717,6 +1886,216 @@ def pca_plot_interactive(
     fig_variance.update_layout(coloraxis_showscale=False)
 
     return fig_scatter, fig_variance, pca_df
+
+
+def run_pca(log2_values,
+            sites="complete",
+            n_components=5,
+            min_observed=2,
+            ):
+    """
+    PCA of runs (samples) on a sites x runs log2 matrix, centred per site, not scaled.
+
+    Same scheme as tmt_batch_correction.sample_pca, for any run layout (used for diaPASEF).
+    Runs that are entirely missing (excluded runs) are dropped first.
+
+    Args:
+        log2_values: DataFrame, sites x runs, log2 intensities with NaN for missing.
+        sites: "complete" (default) — only sites quantified in every run, no imputation;
+            "all" — every site quantified in at least `min_observed` runs, each missing value
+            set to the site's own mean (0 after centring), so it adds nothing to the site's
+            variance. Runs with more missing values are pulled towards the origin in this mode.
+        n_components: number of principal components.
+        min_observed: minimum observed runs per site for sites="all".
+
+    Returns:
+        Dict with scores (DataFrame, runs x PC1..PCn), explained (variance ratios), centred
+        (runs x sites array the PCA was run on), n_sites, missing_fraction (imputed share).
+    """
+    if sites not in ("complete", "all",):
+        raise ValueError(f"sites must be 'complete' or 'all', got {sites!r}")
+    values = log2_values.loc[:, log2_values.notna().any(axis=0)]
+    matrix = values.to_numpy(dtype=float)
+    n_obs = np.isfinite(matrix).sum(axis=1)
+    keep = n_obs == matrix.shape[1] if sites == "complete" else n_obs >= min_observed
+    kept = matrix[keep]
+    site_mean = np.nanmean(kept, axis=1, keepdims=True)
+    centred = np.nan_to_num(kept - site_mean, nan=0.0).T
+    n_comp = min(n_components, centred.shape[0], centred.shape[1])
+    pca = PCA(n_components=n_comp, random_state=0)
+    coords = pca.fit_transform(centred)
+    scores = pd.DataFrame(coords,
+                          index=values.columns,
+                          columns=[f"PC{i + 1}" for i in range(n_comp)],)
+    return {"scores": scores,
+            "explained": pca.explained_variance_ratio_,
+            "centred": centred,
+            "n_sites": int(keep.sum()),
+            "missing_fraction": float(np.isnan(kept).mean()) if kept.size else 0.0,}
+
+
+def pca_grouping_metrics(pca_result,
+                         sample_info,
+                         factors=("batch", "cell_line", "timepoint", "group",),
+                         replicate_group="group",
+                         n_pcs=5,
+                         reference_runs=None,
+                         ):
+    """
+    How much of the run-to-run variance each factor explains, and how tightly replicates group.
+
+    Args:
+        pca_result: dict returned by run_pca (or tmt_batch_correction.sample_pca).
+        sample_info: DataFrame indexed by run column with one column per factor.
+        factors: factor columns whose share of the total variance is reported (`var_<factor>`:
+            between-level sum of squares / total sum of squares, on the full centred matrix, not
+            only the leading PCs).
+        replicate_group: column naming the replicate groups (runs that should coincide).
+        n_pcs: leading PCs used for within_between and silhouette.
+        reference_runs: optional run columns of a pooled technical reference (e.g. the diaPASEF
+            MIX injections, same material once per batch). They are left out of every other
+            metric and reported as `reference_spread`: mean distance between the reference runs
+            / mean distance between the other runs, first n_pcs PCs. ~0 means the reference
+            injections coincide (batch removed); it cannot reach 0 because of single-run noise.
+
+    Returns:
+        Dict with n_sites, imputed, var_<factor> for each factor, within_between (mean distance
+        between replicates of one group / mean distance between runs of different groups; smaller
+        is better), silhouette (by replicate group; larger is better), PC1, PC2 ratios and, if
+        reference_runs is given, reference_spread.
+    """
+    from sklearn.metrics import silhouette_score
+
+    all_scores = pca_result["scores"]
+    reference_runs = [r for r in (reference_runs or []) if r in all_scores.index]
+    is_reference = all_scores.index.isin(reference_runs)
+    scores = all_scores.loc[~is_reference]
+    info = sample_info.loc[scores.index]
+    centred = pca_result["centred"][~is_reference]
+    total = float((centred ** 2).sum())
+    out = {"n_sites": pca_result["n_sites"],
+           "imputed": pca_result.get("missing_fraction", 0.0),}
+    for factor in factors:
+        labels = info[factor].astype(str).to_numpy()
+        between = 0.0
+        for label in np.unique(labels):
+            members = centred[labels == label]
+            between += len(members) * float((members.mean(axis=0) ** 2).sum())
+        out[f"var_{factor}"] = between / total
+
+    n_pcs = min(n_pcs, scores.shape[1])
+    coords = scores[[f"PC{i + 1}" for i in range(n_pcs)]].to_numpy()
+    groups = info[replicate_group].astype(str).to_numpy()
+    distance = np.sqrt(((coords[:, None, :] - coords[None, :, :]) ** 2).sum(axis=2))
+    same = groups[:, None] == groups[None, :]
+    off_diagonal = ~np.eye(len(groups), dtype=bool)
+    out["within_between"] = float(distance[same & off_diagonal].mean() / distance[~same].mean())
+    if len(reference_runs) >= 2:
+        ref_coords = all_scores.loc[reference_runs, [f"PC{i + 1}" for i in range(n_pcs)]].to_numpy()
+        ref_distance = np.sqrt(((ref_coords[:, None, :] - ref_coords[None, :, :]) ** 2).sum(axis=2))
+        ref_off = ~np.eye(len(reference_runs), dtype=bool)
+        out["reference_spread"] = float(ref_distance[ref_off].mean() / distance[off_diagonal].mean())
+    out["silhouette"] = float(silhouette_score(coords, groups,))
+    out["PC1"] = float(pca_result["explained"][0])
+    out["PC2"] = float(pca_result["explained"][1])
+    return out
+
+
+def plot_pca_stages(results,
+                    sample_info,
+                    color_by=("batch", "cell_line", "timepoint",),
+                    pcs=(1, 2,),
+                    palettes=None,
+                    panel_size=(4.2, 3.8,),
+                    title=None,
+                    save_path=None,
+                    highlight=None,
+                    highlight_label="batch",
+                    point_size=16,
+                    ):
+    """
+    Grid of run PCAs: one column per processing stage, one row per colouring factor.
+
+    Reading down a column shows what one stage's PCA is organised by; reading along a row shows
+    how one factor (e.g. batch) loses or gains structure through the corrections.
+
+    Args:
+        results: dict {stage name: dict returned by run_pca}, in display order.
+        sample_info: DataFrame indexed by run column holding the color_by columns.
+        color_by: factors to colour by, one row each.
+        pcs: the two principal components to draw (1-based).
+        palettes: optional dict {factor: {level: colour}}. Defaults: cell_line ->
+            CELL_LINE_COLORS, timepoint -> viridis in experimental order, others -> tab10.
+        panel_size: (width, height) of one panel in inches.
+        title: optional figure title.
+        save_path: optional path to save the figure.
+        highlight: optional run columns (e.g. the MIX references) drawn in every panel as large
+            black-edged stars instead of coloured dots, annotated with their `highlight_label`
+            column (default the batch). They are left out of the colour legends.
+        highlight_label: sample_info column written next to each highlighted run.
+        point_size: marker area of the run dots (matplotlib `s`, points²; default 16). Doubling the
+            diameter means 4x this value.
+
+    Returns:
+        The matplotlib Figure.
+    """
+    highlight = [r for r in (highlight or [])]
+    palettes = dict(palettes or {})
+    for factor in color_by:
+        if factor in palettes:
+            continue
+        levels = list(dict.fromkeys(sample_info.drop(index=highlight, errors="ignore")[factor].astype(str)))
+        if factor == "cell_line":
+            palettes[factor] = {level: CELL_LINE_COLORS.get(level, "grey") for level in levels}
+        elif factor == "timepoint":
+            ordered = _order_timepoints(levels)
+            cmap = plt.cm.viridis
+            palettes[factor] = {level: cmap(i / max(len(ordered) - 1, 1)) for i, level in enumerate(ordered)}
+        else:
+            cmap = plt.cm.tab10
+            palettes[factor] = {level: cmap(i % 10) for i, level in enumerate(sorted(levels))}
+
+    x_name, y_name = f"PC{pcs[0]}", f"PC{pcs[1]}"
+    n_rows, n_cols = len(color_by), len(results)
+    fig, axes = plt.subplots(n_rows, n_cols,
+                             figsize=(panel_size[0] * n_cols + 1.6, panel_size[1] * n_rows),
+                             squeeze=False,)
+    for col, (stage, result) in enumerate(results.items()):
+        scores = result["scores"]
+        info = sample_info.loc[scores.index]
+        marked = scores.index.isin(highlight)
+        for row, factor in enumerate(color_by):
+            ax = axes[row, col]
+            labels = info[factor].astype(str)
+            for level, colour in palettes[factor].items():
+                members = (labels == level) & ~marked
+                if members.any():
+                    ax.scatter(scores.loc[members, x_name], scores.loc[members, y_name],
+                               color=colour, s=point_size, edgecolor="white", linewidth=0.3, label=level,)
+            if marked.any():
+                ax.scatter(scores.loc[marked, x_name], scores.loc[marked, y_name], marker="*", s=180,
+                           color="white", edgecolor="black", linewidth=1.2, zorder=5, label="MIX reference",)
+                for run in scores.index[marked]:
+                    ax.annotate(str(sample_info.loc[run, highlight_label]),
+                                (scores.loc[run, x_name], scores.loc[run, y_name]),
+                                xytext=(5, 4), textcoords="offset points", fontsize=8, weight="bold", zorder=6,)
+            ax.set_xlabel(f"{x_name} ({result['explained'][pcs[0] - 1]:.1%})", fontsize=8)
+            ax.set_ylabel(f"{y_name} ({result['explained'][pcs[1] - 1]:.1%})", fontsize=8)
+            ax.tick_params(labelsize=7)
+            ax.grid(alpha=0.25)
+            if row == 0:
+                imputed = result.get("missing_fraction", 0.0)
+                ax.set_title(f"{stage}\n{result['n_sites']} sites"
+                             + (f", {imputed:.0%} imputed" if imputed > 0 else ""), fontsize=9)
+            if col == n_cols - 1:
+                ax.legend(title=factor, fontsize=7, title_fontsize=8, loc="center left",
+                          bbox_to_anchor=(1.02, 0.5), frameon=False, markerscale=1.4,)
+    if title:
+        fig.suptitle(title, weight="bold",)
+    fig.tight_layout()
+    _save_figure(fig,
+                 save_path,)
+    return fig
 
 
 def pca_centroid_plot_interactive(df,
@@ -2680,6 +3059,48 @@ def _responsive_mask(df,
     return responsive.fillna(False,).astype(bool,), tested
 
 
+def limma_hit_counts(df,
+                     fdr_columns,
+                     fc_tag="",
+                     fdr=0.05,
+                     min_abs_fc=1.0,
+                     ):
+    """
+    Count tested and significant features for each limma contrast, one row per cell line.
+
+    Works for any contrast family whose columns follow
+    {cell_line}_log2:FDR{tag}_{condition}_{timepoint} with a matching
+    {cell_line}_log2:limmaFC{tag}_{condition}_{timepoint}, e.g. timepoint vs starve (tag '') or
+    mutant vs WT (tag 'vsWT', proteome limma). NaN = not tested, so `tested` counts non-missing FDRs.
+
+    Args:
+        df: table carrying the limma columns.
+        fdr_columns: FDR columns to summarise, e.g. ['WT_log2:FDR_EGF_15', ...].
+        fc_tag: tag between 'limmaFC' and the condition in the fold-change column ('' or 'vsWT').
+        fdr: FDR threshold.
+        min_abs_fc: |log2 FC| threshold for the stricter count.
+
+    Returns:
+        DataFrame indexed by cell line, with a (count, timepoint) column MultiIndex: tested,
+        FDR<fdr, and FDR<fdr & |FC|>=min_abs_fc for every timepoint.
+
+    """
+    rows = {}
+    for col in fdr_columns:
+        cell_line, _, condition, timepoint = col.split("_")
+        fc_col = f"{cell_line}_log2:limmaFC{fc_tag}_{condition}_{timepoint}"
+        significant = df[col] < fdr
+        rows[(cell_line, timepoint)] = {"tested": int(df[col].notna().sum()),
+                                        f"FDR<{fdr:g}": int(significant.sum()),
+                                        f"FDR<{fdr:g} & |FC|>={min_abs_fc:g}":
+                                            int((significant & (df[fc_col].abs() >= min_abs_fc)).sum()),}
+    table = pd.DataFrame(rows).T.unstack(level=1)
+    timepoints = _order_timepoints(table.columns.get_level_values(1))
+    cell_lines = list(dict.fromkeys(c.split("_")[0] for c in fdr_columns))
+    return table.reindex(index=cell_lines,
+                         columns=pd.MultiIndex.from_product([table.columns.levels[0], timepoints]),)
+
+
 def limma_peak_timepoints(df,
                           cell_line="WT",
                           conditions=("EGF", "INS", "EGFnINS",),
@@ -3369,6 +3790,7 @@ def align_profiles(profiles,
 def _rowwise_correlation(a,
                          b,
                          method="uncentered",
+                         min_timepoints=None,
                          ):
     """
     Correlation between matching rows of two equally shaped arrays.
@@ -3378,33 +3800,48 @@ def _rowwise_correlation(a,
         b: 2-D array of the same shape.
         method: "pearson", "spearman" or "uncentered" (cosine similarity, i.e. Pearson without
             removing the row mean).
+        min_timepoints: None (default) — rows are expected complete (a NaN gives NaN). An integer —
+            each row is correlated over the columns finite in BOTH arrays, and rows with fewer
+            such columns get NaN (added 2026-11-26 for the no-coverage-filter mode).
 
     Returns:
         1-D array with one coefficient per row; NaN where a row has zero variance (pearson /
-        spearman) or zero norm (uncentered).
+        spearman), zero norm (uncentered) or too few shared columns.
 
     """
     a = np.asarray(a, dtype=float,)
     b = np.asarray(b, dtype=float,)
+    if min_timepoints is not None:
+        shared = np.isfinite(a) & np.isfinite(b)
+        a = np.where(shared, a, np.nan)
+        b = np.where(shared, b, np.nan)
+        n_shared = shared.sum(axis=1,)
     if method == "spearman":
         a = pd.DataFrame(a,).rank(axis=1,).to_numpy()
         b = pd.DataFrame(b,).rank(axis=1,).to_numpy()
         method = "pearson"
     if method == "pearson":
-        a = a - a.mean(axis=1, keepdims=True,)
-        b = b - b.mean(axis=1, keepdims=True,)
+        with np.errstate(invalid="ignore",):
+            a = a - np.nanmean(a, axis=1, keepdims=True,)
+            b = b - np.nanmean(b, axis=1, keepdims=True,)
     elif method != "uncentered":
         raise ValueError(f"method must be 'pearson', 'spearman' or 'uncentered', got {method!r}.")
+    if min_timepoints is not None:
+        a = np.nan_to_num(a, nan=0.0,)
+        b = np.nan_to_num(b, nan=0.0,)
     num = (a * b).sum(axis=1,)
     den = np.sqrt((a ** 2).sum(axis=1,) * (b ** 2).sum(axis=1,))
     with np.errstate(invalid="ignore", divide="ignore",):
         r = num / den
     r[den == 0] = np.nan
+    if min_timepoints is not None:
+        r[n_shared < min_timepoints] = np.nan
     return r
 
 
 def global_profile_correlation(profiles,
                                method="pearson",
+                               complete_only=True,
                                ):
     """
     One correlation per pair of profiles, over every site x timepoint value.
@@ -3414,15 +3851,20 @@ def global_profile_correlation(profiles,
     fold changes dominate, and flat sites contribute little but their noise.
 
     Args:
-        profiles: dict {name: sites x timepoints DataFrame}; aligned internally (complete rows only).
+        profiles: dict {name: sites x timepoints DataFrame}; aligned internally.
         method: "pearson" (default) or "spearman".
+        complete_only: True (default) — only sites complete in every profile at every timepoint;
+            False — every site x timepoint value observed in both profiles of a pair (pairwise
+            complete), so different pairs use different values.
 
     Returns:
         Square DataFrame (names x names) of correlation coefficients. The number of sites used is
-        stored in `.attrs["n_sites"]`, the timepoints in `.attrs["timepoints"]`.
+        stored in `.attrs["n_sites"]` (all aligned rows when complete_only=False), the timepoints
+        in `.attrs["timepoints"]`.
 
     """
-    aligned = align_profiles(profiles,)
+    aligned = align_profiles(profiles,
+                             dropna=complete_only,)
     flat = pd.DataFrame({n: m.to_numpy().ravel() for n, m in aligned.items()},)
     matrix = flat.corr(method=method,)
     first = next(iter(aligned.values()),)
@@ -3437,6 +3879,7 @@ def per_site_profile_correlation(profiles,
                                  method="uncentered",
                                  shuffle=False,
                                  seed=0,
+                                 min_timepoints=None,
                                  ):
     """
     Correlation between the temporal profiles of the same site in two cell lines / datasets.
@@ -3457,12 +3900,18 @@ def per_site_profile_correlation(profiles,
             it comes from structure shared by all sites (a common per-timepoint shift, or the
             generic early-peak shape of the EGF response), not from site identity.
         seed: random seed for the permutation.
+        min_timepoints: None (default) — only sites complete in every profile at every timepoint.
+            An integer — no completeness requirement: each pair is correlated per site over the
+            timepoints observed in both profiles, and sites with fewer than this many shared
+            timepoints are dropped for that pair (so pairs can have different site counts).
 
     Returns:
-        Long DataFrame with columns match_key, profile_a, profile_b, r (one row per site per pair).
+        Long DataFrame with columns match_key, profile_a, profile_b, r (one row per site per pair;
+        with min_timepoints, only sites with enough shared timepoints).
 
     """
-    aligned = align_profiles(profiles,)
+    aligned = align_profiles(profiles,
+                             dropna=min_timepoints is None,)
     names = list(aligned,)
     if reference is not None:
         if reference not in aligned:
@@ -3474,16 +3923,27 @@ def per_site_profile_correlation(profiles,
     rng = np.random.default_rng(seed,)
     frames = []
     for a, b in pairs:
+        values_a = aligned[a].to_numpy()
         values_b = aligned[b].to_numpy()
+        keys = aligned[a].index
+        if min_timepoints is not None:
+            # sites usable for this pair; the shuffle permutes within this set, so the random
+            # layer covers the same sites as the real one
+            usable = (np.isfinite(values_a) & np.isfinite(values_b)).sum(axis=1,) >= min_timepoints
+            values_a, values_b, keys = values_a[usable], values_b[usable], keys[usable]
         if shuffle:
             values_b = values_b[rng.permutation(len(values_b,),)]
-        r = _rowwise_correlation(aligned[a].to_numpy(),
+        r = _rowwise_correlation(values_a,
                                  values_b,
-                                 method=method,)
-        frames.append(pd.DataFrame({"match_key": aligned[a].index,
-                                    "profile_a": a,
-                                    "profile_b": b,
-                                    "r": r,}),)
+                                 method=method,
+                                 min_timepoints=min_timepoints,)
+        frame = pd.DataFrame({"match_key": keys,
+                              "profile_a": a,
+                              "profile_b": b,
+                              "r": r,})
+        if min_timepoints is not None:
+            frame = frame[frame["r"].notna()]
+        frames.append(frame,)
     out = pd.concat(frames, ignore_index=True,)
     out.attrs["method"] = method
     out.attrs["shuffled"] = shuffle
@@ -3584,9 +4044,147 @@ def plot_per_site_distributions(per_site,
     return fig, summary
 
 
+# Standard diaPASEF cell-line colours (WT black, EGFR orange, BRAF1 light blue, SOS1 red,
+# SHOC2 purple, BRAF2 blue, GAB1 green, RPS6KA3 yellow).
+CELL_LINE_COLORS = {"WT": "black",
+                    "EGFRT693A": "orange",
+                    "BRAFS151A1": "lightblue",
+                    "SOS1S1178A": "red",
+                    "SHOC2T71A": "purple",
+                    "BRAFS151A2": "blue",
+                    "GAB1Y259A": "green",
+                    "RPS6KA3S375A": "gold",}
+
+
+def plot_per_site_correlation_histogram(per_site,
+                                        null,
+                                        cell_line_b,
+                                        cell_line_a="WT",
+                                        bins=40,
+                                        color=None,
+                                        ax=None,
+                                        title=None,
+                                        save_path=None,
+                                        stat="count",
+                                        ):
+    """
+    Two-layer histogram of per-site profile correlations between two cell lines: real pairs
+    (the same site in both lines) against random pairs (each site of cell_line_a paired with a
+    different, randomly chosen site of cell_line_b).
+
+    The random layer is the chance level: it shows how much two profiles agree just because all
+    sites share structure (a common per-timepoint shift, or the generic early-peak EGF shape).
+    Only the part of the real distribution that sits to the right of the random one reflects
+    site identity.
+
+    Args:
+        per_site: output of per_site_profile_correlation(profiles, ...) (shuffle=False) that
+            contains the pair (cell_line_a, cell_line_b) in either order.
+        null: output of per_site_profile_correlation(..., shuffle=True) on the same profiles; several
+            seeds may be concatenated with pd.concat for a smoother random layer.
+        cell_line_b: the cell line compared with cell_line_a, typically a mutant, e.g. "EGFRT693A".
+        cell_line_a: the reference cell line (default "WT").
+        bins: number of histogram bins, or an explicit array of bin edges (default 40, over the
+            range of both layers).
+        color: colour of the real-pairs layer; default CELL_LINE_COLORS[cell_line_b], else
+            "tab:blue". The random layer is always grey.
+        ax: optional matplotlib Axes to draw on (for small multiples); if None a new figure is made
+            and shown.
+        title: plot title; default "{cell_line_a} vs {cell_line_b}".
+        save_path: optional path to save the figure (only used when ax is None).
+        stat: y axis. "count" (default) — number of site pairs per bin. The random layer is
+            divided by the number of pooled shuffles (n_random / n_real), so it shows the average
+            count of ONE shuffle and both layers sum to the same number of pairs. "density" —
+            each layer scaled to area 1.
+
+    Returns:
+        Tuple (fig, summary dict) with keys pair, method, n_real, n_random, median_real,
+        median_random, random_p95 and frac_real_above_random_p95 (fraction of real pairs whose r
+        exceeds the 95th percentile of the random pairs; 0.05 expected if there is no site-level
+        agreement).
+
+    """
+    def _select(frame,
+                ):
+        """
+        Pick the r values of the pair (cell_line_a, cell_line_b) in either orientation.
+
+        Args:
+            frame: long per-site correlation DataFrame.
+
+        Returns:
+            1-D array of finite r values.
+
+        """
+        mask = (((frame["profile_a"] == cell_line_a) & (frame["profile_b"] == cell_line_b))
+                | ((frame["profile_a"] == cell_line_b) & (frame["profile_b"] == cell_line_a)))
+        r = frame.loc[mask, "r"].to_numpy(dtype=float,)
+        return r[np.isfinite(r,)]
+
+    r_real = _select(per_site,)
+    r_rand = _select(null,)
+    if r_real.size == 0 or r_rand.size == 0:
+        raise ValueError(f"Pair {cell_line_a} / {cell_line_b} not found in per_site "
+                         f"({r_real.size} values) or null ({r_rand.size} values).")
+
+    if color is None:
+        color = CELL_LINE_COLORS.get(cell_line_b, "tab:blue",)
+    if np.isscalar(bins,):
+        lo = min(r_real.min(), r_rand.min(),)
+        hi = max(r_real.max(), r_rand.max(),)
+        bins = np.linspace(lo, hi, int(bins,) + 1,)
+
+    random_p95 = float(np.percentile(r_rand, 95,),)
+    summary = {"pair": f"{cell_line_a} vs {cell_line_b}",
+               "method": per_site.attrs.get("method", "",),
+               "n_real": int(r_real.size,),
+               "n_random": int(r_rand.size,),
+               "median_real": float(np.median(r_real,),),
+               "median_random": float(np.median(r_rand,),),
+               "random_p95": random_p95,
+               "frac_real_above_random_p95": float((r_real > random_p95).mean(),),}
+
+    own_fig = ax is None
+    if own_fig:
+        fig, ax = plt.subplots(figsize=(7, 4.5),)
+    else:
+        fig = ax.figure
+
+    if stat not in ("count", "density",):
+        raise ValueError(f"stat must be 'count' or 'density', got {stat!r}")
+    n_shuffles = r_rand.size / r_real.size
+    # count: the pooled shuffles are weighted 1/n_shuffles, so the random layer is the average
+    # count of one shuffle; density: both layers scaled to area 1
+    rand_weights = np.full(r_rand.size, 1.0 / n_shuffles,) if stat == "count" else None
+    ax.hist(r_rand, bins=bins, density=(stat == "density"), weights=rand_weights, color="grey", alpha=0.5,
+            label=(f"random pairs (mean of {n_shuffles:.0f} shuffles, median {summary['median_random']:.2f})"
+                   if stat == "count" else f"random pairs (n={r_rand.size}, median {summary['median_random']:.2f})"),)
+    ax.hist(r_real, bins=bins, density=(stat == "density"), color=color, alpha=0.55, edgecolor=color,
+            label=f"real pairs (n={r_real.size}, median {summary['median_real']:.2f})",)
+    ax.axvline(summary["median_random"], color="dimgrey", ls="--", lw=1.2,)
+    ax.axvline(summary["median_real"], color=color, ls="--", lw=1.2,)
+    ax.axvline(0, color="grey", lw=0.6,)
+    ax.set_xlabel(f"per-site {summary['method']} r".replace("  ", " ",),)
+    ax.set_ylabel("site pairs per bin" if stat == "count" else "density")
+    ax.set_title(title if title is not None else summary["pair"], weight="bold",)
+    ax.text(0.02, 0.97,
+            f"real > random p95: {summary['frac_real_above_random_p95']:.0%} (chance 5%)",
+            transform=ax.transAxes, va="top", fontsize=8,)
+    ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(0.0, 0.9),)
+    ax.grid(alpha=0.3,)
+
+    if own_fig:
+        fig.tight_layout()
+        _save_figure(fig,
+                     save_path,)
+        plt.show()
+    return fig, summary
+
+
 def per_timepoint_correlation(profiles,
                               reference=None,
                               method="pearson",
+                              complete_only=True,
                               ):
     """
     Correlation across sites at each timepoint, per pair of profiles.
@@ -3599,12 +4197,16 @@ def per_timepoint_correlation(profiles,
         profiles: dict {name: sites x timepoints DataFrame}; aligned internally (complete rows only).
         reference: name of the reference profile; if None every unordered pair is computed.
         method: "pearson" (default) or "spearman".
+        complete_only: True (default) — only sites complete in every profile at every timepoint;
+            False — at each timepoint, every site observed in both profiles of the pair.
 
     Returns:
-        Long DataFrame with columns profile_a, profile_b, pair, timepoint, r, n_sites.
+        Long DataFrame with columns profile_a, profile_b, pair, timepoint, r, n_sites (sites
+        actually used for that pair and timepoint).
 
     """
-    aligned = align_profiles(profiles,)
+    aligned = align_profiles(profiles,
+                             dropna=complete_only,)
     names = list(aligned,)
     if reference is not None:
         pairs = [(reference, n,) for n in names if n != reference]
@@ -3619,7 +4221,7 @@ def per_timepoint_correlation(profiles,
                          "pair": f"{a} vs {b}",
                          "timepoint": tp,
                          "r": aligned[a][tp].corr(aligned[b][tp], method=method,),
-                         "n_sites": len(aligned[a],),},)
+                         "n_sites": int((aligned[a][tp].notna() & aligned[b][tp].notna()).sum()),},)
     return pd.DataFrame(rows,)
 
 
@@ -3942,4 +4544,1500 @@ def plot_profile_scatter_grid(profiles,
     _save_figure(fig,
                  save_path,)
     plt.show()
+    return fig
+
+
+##############################################################################
+# Section 7: Within-protein peak-timing heterogeneity
+##############################################################################
+#
+# Used by notebooks/02_qc/Protein_peak_heterogeneity.ipynb.
+#
+# The question: on a protein carrying several phosphosites, do those sites reach their
+# maximum response at the same timepoint, or at different ones? Sites that peak apart are
+# evidence of site-specific rather than protein-wide regulation.
+#
+# Three things make the naive count misleading, so every function here exists to put a
+# number next to one of them:
+#
+#   1. A row is a PEPTIDE FORM, not a residue. The `site` key is
+#      `{protein}_{start}_{end}_{n_phos}_{n_localized}[_{positions}]~{sequence}`, so the same
+#      residue appears several times (missed cleavages, oxidation, a localized and a
+#      non-localized form). Counting rows counts the same residue twice and inflates the
+#      answer. `responsive_site_table` collapses to one row per residue via
+#      `site_match_key(key="phosphosite")`.
+#   2. The peak is an ARGMAX OF NOISY VALUES. `peak_agreement_within_site` measures the
+#      technical floor directly: residues measured by more than one peptide form must have
+#      one true peak, so how often those forms disagree is the disagreement rate expected
+#      from measurement error alone. On hme1_2 / EGF it is ~38%.
+#   3. More sites make disagreement nearly certain. With t timepoints and n sites, "all
+#      peak together" gets unlikely fast, so the raw percentage tracks the site-count
+#      distribution. `peak_heterogeneity_null` permutes the peak labels across sites while
+#      holding each protein's site count fixed, which is the rate expected with no
+#      within-protein coordination at all. Report observed AGAINST the null, never alone.
+#
+# Everything is read from the composite `site` key and the standard column scheme, so the
+# same code runs on the TMT tables (hme1_1 / hme1_2 / hek_1) and on hme1_diaPASEF.
+
+
+def _peak_from_columns(values,
+                       timepoints,
+                       ):
+    """
+    Return, per row, the timepoint at which |value| is largest.
+
+    Ranked on the absolute value, so a downregulated site peaks at its deepest point. Ties
+    go to the earliest timepoint, matching `add_peak_timepoints` in src/transformations.py.
+    Rows that are NaN everywhere get NaN rather than a spurious argmax.
+
+    Args:
+        values: DataFrame of numeric columns, one per timepoint, already ordered.
+        timepoints: timepoint labels in the same order as the columns of `values`.
+
+    Returns:
+        Series of timepoint labels (object dtype, NaN where the row is entirely missing),
+        aligned with `values.index`.
+
+    """
+    array = np.abs(values.to_numpy(dtype=float,),)
+    all_missing = np.isnan(array,).all(axis=1,)
+    filled = np.where(np.isnan(array,), -np.inf, array,)
+    index = filled.argmax(axis=1,)
+    labels = np.asarray(list(timepoints,), dtype=object,)[index]
+    return pd.Series(np.where(all_missing, None, labels,),
+                     index=values.index,
+                     dtype=object,)
+
+
+def peak_timepoints_per_site(df,
+                             cell_line,
+                             condition="EGF",
+                             data_type="log2:FC",
+                             exclude_full=True,
+                             exclude_starve=True,
+                             ):
+    """
+    Label every row with the timepoint at which its response peaks.
+
+    Reads the `{cell_line}_{data_type}_{condition}_{timepoint}` columns through ColumnSpec,
+    orders them with `_order_timepoints`, and takes the argmax of the absolute value. On the
+    `log2:FC` scale `starve` is identically 0 and `full` is not a response to the
+    stimulation, so both are excluded by default.
+
+    Args:
+        df: DataFrame following the project naming convention.
+        cell_line: cell-line prefix, e.g. "WT" or "EGFRT693A".
+        condition: condition token without underscores, e.g. "EGF".
+        data_type: data type to rank, default "log2:FC". "log2:limmaFC" also works.
+        exclude_full: if True, drop the 'full' timepoint before ranking.
+        exclude_starve: if True, drop the 'starve' timepoint before ranking.
+
+    Returns:
+        Tuple (peaks, timepoints): a Series of timepoint labels aligned with df, and the
+        ordered list of timepoint labels that were ranked.
+
+    """
+    columns = ColumnSpec.select(df,
+                                cell_lines=[cell_line],
+                                data_type=data_type,
+                                conditions=[f"_{condition}_"],
+                                exclude_full=exclude_full,
+                                exclude_replicate_cols=True,)
+    if not columns:
+        raise ValueError(f"No '{data_type}' columns found for cell line '{cell_line}' and "
+                         f"condition '{condition}'. Check the cell-line prefix and that the "
+                         f"condition token is spelled as in the column names.")
+
+    by_timepoint = {c.split("_",)[3]: c for c in columns}
+    if exclude_starve:
+        by_timepoint.pop("starve", None,)
+    timepoints = _order_timepoints(by_timepoint.keys(),)
+    if len(timepoints) < 2:
+        raise ValueError(f"Only {len(timepoints)} timepoint(s) left after exclusions "
+                         f"({timepoints}); a peak is not defined.")
+
+    ordered_columns = [by_timepoint[t] for t in timepoints]
+    return _peak_from_columns(df[ordered_columns], timepoints,), timepoints
+
+
+def responsive_site_table(df,
+                          cell_line,
+                          condition="EGF",
+                          fdr_threshold=0.05,
+                          ffdr_cell_line=None,
+                          localization="single",
+                          data_type="log2:FC",
+                          site_col="site",
+                          protein_col="protein_Id",
+                          protein_name_col="protein_name",
+                          exclude_full=True,
+                          exclude_starve=True,
+                          verbose=True,
+                          ):
+    """
+    Build the one-row-per-residue table of limma-responsive phosphosites with their peaks.
+
+    The filtering chain, in order:
+      1. localization  — see the `localization` argument. Without this a row is a peptide
+                         form, not a residue, and the same residue is counted twice.
+      2. limma omnibus F — `{ffdr_cell_line}_log2:FFDR_{condition}_omnibus < fdr_threshold`
+                         via `_responsive_mask(method="omnibus")`. Sites limma never tested
+                         carry NaN and are dropped, never treated as non-significant.
+      3. peak          — argmax |data_type| over the stimulation timepoints.
+      4. deduplication — one row per residue key (`protein_Id` + localized positions). Where
+                         several peptide forms report the same residue the most complete
+                         profile is kept, via `deduplicate_by_key`.
+
+    Args:
+        df: DataFrame with the composite `site` key, limma omnibus columns and FC columns.
+        cell_line: cell-line prefix whose fold changes define the peak, e.g. "WT".
+        condition: condition token without underscores, e.g. "EGF".
+        fdr_threshold: omnibus FFDR cutoff, default 0.05.
+        ffdr_cell_line: cell line whose omnibus column defines significance. Defaults to
+            `cell_line`. Set it to "ANYLINEC" (or "ANYLINE") on the corrected diaPASEF table
+            to keep one common site set across all eight cell lines.
+        localization: which rows are accepted as a residue:
+            "single" (default) exactly one phosphorylation, confidently localized — one row
+                     is one residue, the same rule src/kinase_prediction.py uses.
+            "all_localized" every phosphorylation on the peptide localized; multiply
+                     phosphorylated forms are kept as their own combined species
+                     (e.g. 'P12345_S565T569').
+            "any"    no localization filter — peptide forms, not residues. Inflates the
+                     answer; provided only as a sensitivity check.
+        data_type: data type whose argmax defines the peak, default "log2:FC".
+        site_col: composite site-key column, default "site".
+        protein_col: accession column, default "protein_Id".
+        protein_name_col: gene/protein name column, default "protein_name".
+        exclude_full: if True, drop the 'full' timepoint before ranking the peak.
+        exclude_starve: if True, drop the 'starve' timepoint before ranking the peak.
+        verbose: if True, print the row count surviving each step.
+
+    Returns:
+        Tuple (table, counts):
+          table  DataFrame indexed by residue key with columns protein_Id, protein_name,
+                 site, peak, ffdr — one row per residue.
+          counts dict of the row count after each filtering step, plus the ordered
+                 timepoint list under "timepoints".
+
+    """
+    if localization not in ("single", "all_localized", "any",):
+        raise ValueError(f"localization must be 'single', 'all_localized' or 'any', "
+                         f"got {localization!r}.")
+
+    ffdr_cell_line = ffdr_cell_line or cell_line
+    counts = {"rows": len(df,)}
+
+    parts = parse_site_key(df,
+                           site_col=site_col,)
+    if localization == "single":
+        keep = (parts["n_phos"] == 1) & (parts["n_localized"] == 1)
+    elif localization == "all_localized":
+        keep = (parts["n_phos"] > 0) & (parts["n_localized"] == parts["n_phos"])
+    else:
+        keep = pd.Series(True, index=df.index,)
+    work = df.loc[keep.fillna(False,)].copy()
+    counts["localized"] = len(work,)
+
+    responsive, tested = _responsive_mask(work,
+                                          cell_line=ffdr_cell_line,
+                                          condition=condition,
+                                          method="omnibus",
+                                          fdr_threshold=fdr_threshold,
+                                          exclude_full=exclude_full,)
+    counts["limma_tested"] = int(tested.sum(),)
+    work = work.loc[responsive]
+    counts["responsive"] = len(work,)
+    if work.empty:
+        raise ValueError(f"No sites left after the FFDR filter for {ffdr_cell_line} / "
+                         f"{condition} at FDR < {fdr_threshold}. Are the limma results "
+                         f"merged into this table?")
+
+    peaks, timepoints = peak_timepoints_per_site(work,
+                                                 cell_line=cell_line,
+                                                 condition=condition,
+                                                 data_type=data_type,
+                                                 exclude_full=exclude_full,
+                                                 exclude_starve=exclude_starve,)
+    work = work.assign(peak=peaks,)
+    work = work.loc[work["peak"].notna()]
+    counts["with_peak"] = len(work,)
+
+    key = site_match_key(work,
+                         key="phosphosite" if localization != "any" else "site",
+                         site_col=site_col,
+                         protein_col=protein_col,)
+    profile_columns = ColumnSpec.select(work,
+                                        cell_lines=[cell_line],
+                                        data_type=data_type,
+                                        conditions=[f"_{condition}_"],
+                                        exclude_full=exclude_full,
+                                        exclude_replicate_cols=True,)
+    deduplicated, n_dropped = deduplicate_by_key(work,
+                                                 key=key,
+                                                 profile_cols=profile_columns,)
+    counts["residues"] = len(deduplicated,)
+    counts["duplicate_forms_dropped"] = int(n_dropped,)
+    counts["timepoints"] = timepoints
+
+    ffdr_column = f"{ffdr_cell_line}_log2:FFDR_{condition}_omnibus"
+    table = pd.DataFrame({protein_col: deduplicated[protein_col].astype(str,),
+                          protein_name_col: deduplicated[protein_name_col],
+                          "site": deduplicated[site_col],
+                          "peak": deduplicated["peak"],
+                          "ffdr": deduplicated[ffdr_column],},
+                         index=deduplicated.index,)
+    counts["proteins"] = int(table[protein_col].nunique(),)
+
+    if verbose:
+        print(f"{cell_line} / {condition}  (significance from {ffdr_cell_line}, "
+              f"FFDR < {fdr_threshold}, localization='{localization}')")
+        print(f"  rows in table                  : {counts['rows']:>7}")
+        print(f"  localized                      : {counts['localized']:>7}")
+        print(f"  tested by limma                : {counts['limma_tested']:>7}")
+        print(f"  responsive (FFDR < {fdr_threshold})      : {counts['responsive']:>7}")
+        print(f"  with a defined peak            : {counts['with_peak']:>7}")
+        print(f"  distinct residues (deduplicated): {counts['residues']:>6}  "
+              f"({counts['duplicate_forms_dropped']} duplicate peptide forms dropped)")
+        print(f"  proteins                       : {counts['proteins']:>7}")
+        print(f"  timepoints ranked              : {timepoints}")
+    return table, counts
+
+
+def peak_agreement_within_site(df,
+                               cell_line,
+                               condition="EGF",
+                               fdr_threshold=0.05,
+                               ffdr_cell_line=None,
+                               localization="single",
+                               data_type="log2:FC",
+                               min_peak_separation=1,
+                               site_col="site",
+                               protein_col="protein_Id",
+                               exclude_full=True,
+                               exclude_starve=True,
+                               ):
+    """
+    Measure the technical floor: do two peptide forms of the SAME residue agree on the peak?
+
+    A residue has one true peak timepoint, so whenever it is reported by more than one
+    peptide form (missed cleavage, oxidation, a different charge state) the forms must
+    agree. How often they do not is the peak-disagreement rate produced by measurement error
+    alone, with no biology in it. Any within-protein heterogeneity below this level is not
+    interpretable.
+
+    Runs the same localization and FFDR filters as `responsive_site_table` but stops BEFORE
+    deduplication, which is where the duplicate forms would otherwise be discarded.
+
+    Args:
+        df: DataFrame with the composite site key, limma omnibus and FC columns.
+        cell_line: cell-line prefix whose fold changes define the peak.
+        condition: condition token without underscores, e.g. "EGF".
+        fdr_threshold: omnibus FFDR cutoff, default 0.05.
+        ffdr_cell_line: cell line whose omnibus column defines significance (default
+            `cell_line`).
+        localization: localization rule, as in `responsive_site_table`.
+        data_type: data type whose argmax defines the peak, default "log2:FC".
+        min_peak_separation: how far apart two forms must place the peak to count as disagreeing,
+            in positions on the timepoint grid. Must match the value used for the observed rate.
+        site_col: composite site-key column, default "site".
+        protein_col: accession column, default "protein_Id".
+        exclude_full: if True, drop the 'full' timepoint before ranking.
+        exclude_starve: if True, drop the 'starve' timepoint before ranking.
+
+    Returns:
+        Dict with n_residues_multi_form (residues seen as >1 peptide form),
+        n_disagree, pct_disagree (the technical floor, NaN when nothing is duplicated) and
+        median_forms.
+
+    """
+    ffdr_cell_line = ffdr_cell_line or cell_line
+
+    parts = parse_site_key(df,
+                           site_col=site_col,)
+    if localization == "single":
+        keep = (parts["n_phos"] == 1) & (parts["n_localized"] == 1)
+    elif localization == "all_localized":
+        keep = (parts["n_phos"] > 0) & (parts["n_localized"] == parts["n_phos"])
+    else:
+        keep = pd.Series(True, index=df.index,)
+    work = df.loc[keep.fillna(False,)].copy()
+
+    responsive, _ = _responsive_mask(work,
+                                     cell_line=ffdr_cell_line,
+                                     condition=condition,
+                                     method="omnibus",
+                                     fdr_threshold=fdr_threshold,
+                                     exclude_full=exclude_full,)
+    work = work.loc[responsive]
+
+    peaks, timepoints = peak_timepoints_per_site(work,
+                                                 cell_line=cell_line,
+                                                 condition=condition,
+                                                 data_type=data_type,
+                                                 exclude_full=exclude_full,
+                                                 exclude_starve=exclude_starve,)
+    position = {t: i for i, t in enumerate(timepoints,)}
+    work = work.assign(peak=peaks,)
+    work = work.loc[work["peak"].notna()]
+    work = work.assign(_position=work["peak"].map(position,),
+                       _residue=site_match_key(work,
+                                               key="phosphosite",
+                                               site_col=site_col,
+                                               protein_col=protein_col,).to_numpy(),)
+    work = work.loc[work["_residue"].notna()]
+
+    grouped = work.groupby("_residue",)["_position"].agg(n_forms="size",
+                                                         span=lambda x: x.max() - x.min(),)
+    multi = grouped.loc[grouped["n_forms"] > 1]
+    disagree = multi["span"] >= min_peak_separation
+    return {"n_residues_multi_form": int(len(multi,),),
+            "n_disagree": int(disagree.sum(),),
+            "pct_disagree": float(disagree.mean() * 100,) if len(multi,) else np.nan,
+            "median_forms": float(multi["n_forms"].median(),) if len(multi,) else np.nan,}
+
+
+def peak_heterogeneity_null(table,
+                            protein_col="protein_Id",
+                            min_sites=2,
+                            min_peak_separation=1,
+                            n_permutations=200,
+                            random_state=0,
+                            ):
+    """
+    Rate of within-protein peak disagreement expected with no coordination at all.
+
+    Permutes the peak labels across all sites while holding each protein's site count fixed,
+    so the null keeps the observed site-count distribution and the observed marginal
+    distribution of peak timepoints, and removes only the association between them. The
+    observed percentage is only interpretable against this: with 5 timepoints, a protein
+    carrying 10 sites is essentially guaranteed to show more than one peak whatever the
+    biology.
+
+    Observed BELOW the null means sites on a protein are more synchronised than chance, not
+    that they are independent.
+
+    Args:
+        table: per-site table with `protein_col` and a "peak_position" column (the index of the
+            site's peak on the ordered timepoint grid), as built by `protein_peak_heterogeneity`.
+        protein_col: accession column, default "protein_Id".
+        min_sites: minimum significant sites for a protein to enter, default 2.
+        min_peak_separation: required distance between the earliest and latest peak, in positions
+            on the timepoint grid. Must be the same value the observed rate was computed with, or
+            the two are not comparable.
+        n_permutations: number of permutations, default 200.
+        random_state: seed for reproducibility.
+
+    Returns:
+        Tuple (overall, by_size): the mean and SD of the null percentage across all qualifying
+        proteins, and a DataFrame of the null percentage per site-count bin.
+
+    """
+    rng = np.random.default_rng(random_state,)
+    proteins = table[protein_col].to_numpy()
+    positions = table["peak_position"].to_numpy(dtype=float,)
+
+    percentages = []
+    per_size = []
+    for _ in range(n_permutations,):
+        shuffled = pd.DataFrame({"protein": proteins,
+                                 "position": rng.permutation(positions,),},)
+        grouped = shuffled.groupby("protein",)["position"].agg(n_sites="size",
+                                                               span=lambda x: x.max() - x.min(),)
+        grouped = grouped.loc[grouped["n_sites"] >= min_sites]
+        heterogeneous = grouped["span"] >= min_peak_separation
+        percentages.append(heterogeneous.mean() * 100,)
+        per_size.append(grouped.assign(heterogeneous=heterogeneous,),)
+
+    pooled = pd.concat(per_size,)
+    pooled["bin"] = _site_count_bins(pooled["n_sites"],)
+    by_size = (pooled.groupby("bin", observed=True,)["heterogeneous"].mean() * 100).round(1,)
+    overall = {"null_pct_mean": float(np.mean(percentages,),),
+               "null_pct_sd": float(np.std(percentages,),),
+               "n_permutations": int(n_permutations,),}
+    return overall, by_size.rename("null_pct",).to_frame()
+
+
+def _site_count_bins(n_sites,):
+    """
+    Bin a per-protein significant-site count into the reporting groups.
+
+    Args:
+        n_sites: Series of per-protein site counts.
+
+    Returns:
+        Categorical Series with the bins 2, 3, 4-5, 6-10, >10.
+
+    """
+    return pd.cut(n_sites,
+                  bins=[1, 2, 3, 5, 10, np.inf,],
+                  labels=["2", "3", "4-5", "6-10", ">10",],)
+
+
+def protein_peak_heterogeneity(df,
+                               cell_line,
+                               condition="EGF",
+                               fdr_threshold=0.05,
+                               ffdr_cell_line=None,
+                               localization="single",
+                               data_type="log2:FC",
+                               min_sites=2,
+                               min_peak_separation=1,
+                               n_permutations=200,
+                               random_state=0,
+                               site_col="site",
+                               protein_col="protein_Id",
+                               protein_name_col="protein_name",
+                               exclude_full=True,
+                               exclude_starve=True,
+                               verbose=True,
+                               ):
+    """
+    Count the proteins whose significant phosphosites peak at different timepoints.
+
+    The headline number is the share of proteins carrying at least `min_sites` responsive
+    sites whose sites do not all peak at the same timepoint. It is reported next to two
+    reference values without which it cannot be read: the permutation null
+    (`peak_heterogeneity_null`) and the technical floor (`peak_agreement_within_site`).
+
+    `min_peak_separation` gives a conservative variant. At 1 (default) any difference counts;
+    at 2 the protein's earliest and latest peak must be at least two positions apart on the
+    timepoint grid, which absorbs the one-timepoint jitter that dominates the technical floor.
+
+    Args:
+        df: DataFrame with the composite site key, limma omnibus columns and FC columns.
+        cell_line: cell-line prefix whose fold changes define the peak, e.g. "WT".
+        condition: condition token without underscores, e.g. "EGF".
+        fdr_threshold: omnibus FFDR cutoff, default 0.05.
+        ffdr_cell_line: cell line whose omnibus column defines significance (default
+            `cell_line`; "ANYLINEC" on the corrected diaPASEF table).
+        localization: localization rule, as in `responsive_site_table`.
+        data_type: data type whose argmax defines the peak, default "log2:FC".
+        min_sites: minimum responsive sites for a protein to enter the denominator, default 2.
+        min_peak_separation: required distance between the earliest and latest peak, in
+            positions on the timepoint grid, default 1 (any difference).
+        n_permutations: permutations for the null, default 200. Set to 0 to skip it.
+        random_state: seed for the null.
+        site_col: composite site-key column, default "site".
+        protein_col: accession column, default "protein_Id".
+        protein_name_col: gene/protein name column, default "protein_name".
+        exclude_full: if True, drop the 'full' timepoint before ranking the peak.
+        exclude_starve: if True, drop the 'starve' timepoint before ranking the peak.
+        verbose: if True, print the filtering chain and the result.
+
+    Returns:
+        Tuple (per_protein, summary):
+          per_protein DataFrame, one row per protein with at least one responsive site:
+                      protein_name, n_sites, n_distinct_peaks, peaks (';'-joined, in time
+                      order), peak_span (grid positions between earliest and latest) and
+                      heterogeneous (bool, NaN for proteins below `min_sites`).
+          summary     dict with the counts, the percentages, the null and the technical
+                      floor, plus the per-site table under "sites" and the per-site-count
+                      breakdown under "by_size".
+
+    """
+    table, counts = responsive_site_table(df,
+                                          cell_line=cell_line,
+                                          condition=condition,
+                                          fdr_threshold=fdr_threshold,
+                                          ffdr_cell_line=ffdr_cell_line,
+                                          localization=localization,
+                                          data_type=data_type,
+                                          site_col=site_col,
+                                          protein_col=protein_col,
+                                          protein_name_col=protein_name_col,
+                                          exclude_full=exclude_full,
+                                          exclude_starve=exclude_starve,
+                                          verbose=verbose,)
+
+    timepoints = counts["timepoints"]
+    position = {t: i for i, t in enumerate(timepoints,)}
+    table = table.assign(peak_position=table["peak"].map(position,),)
+
+    grouped = table.groupby([protein_col, protein_name_col,], dropna=False,)
+    per_protein = grouped.agg(n_sites=("peak", "size",),
+                              n_distinct_peaks=("peak", "nunique",),
+                              peak_span=("peak_position", lambda x: int(x.max() - x.min(),),),
+                              peaks=("peak", lambda x: ";".join(sorted(set(x,),
+                                                                      key=timepoints.index,),),),
+                              ).reset_index()
+
+    qualifies = per_protein["n_sites"] >= min_sites
+    per_protein["heterogeneous"] = np.where(qualifies,
+                                            per_protein["peak_span"] >= min_peak_separation,
+                                            None,)
+
+    multi = per_protein.loc[qualifies]
+    n_heterogeneous = int((multi["peak_span"] >= min_peak_separation).sum(),)
+    summary = {"cell_line": cell_line,
+               "condition": condition,
+               "ffdr_cell_line": ffdr_cell_line or cell_line,
+               "fdr_threshold": fdr_threshold,
+               "localization": localization,
+               "min_sites": min_sites,
+               "min_peak_separation": min_peak_separation,
+               "timepoints": timepoints,
+               "n_sites": int(len(table,),),
+               "n_proteins_responsive": int(len(per_protein,),),
+               "n_proteins_multi_site": int(len(multi,),),
+               "n_proteins_heterogeneous": n_heterogeneous,
+               "pct_of_multi_site": float(n_heterogeneous / len(multi,) * 100,) if len(multi,) else np.nan,
+               "pct_of_all_responsive": float(n_heterogeneous / len(per_protein,) * 100,) if len(per_protein,) else np.nan,
+               "counts": counts,
+               "sites": table,}
+
+    by_size = multi.assign(bin=_site_count_bins(multi["n_sites"],),)
+    summary["by_size"] = (by_size.groupby("bin", observed=True,)
+                          .agg(proteins=("heterogeneous", "size",),
+                               observed_pct=("peak_span",
+                                             lambda x: round(float((x >= min_peak_separation).mean() * 100,), 1,),),))
+
+    if n_permutations:
+        null_overall, null_by_size = peak_heterogeneity_null(table,
+                                                             protein_col=protein_col,
+                                                             min_sites=min_sites,
+                                                             min_peak_separation=min_peak_separation,
+                                                             n_permutations=n_permutations,
+                                                             random_state=random_state,)
+        summary.update(null_overall,)
+        summary["by_size"] = summary["by_size"].join(null_by_size,)
+        summary["by_size"]["excess_pts"] = (summary["by_size"]["observed_pct"]
+                                            - summary["by_size"]["null_pct"]).round(1,)
+
+    summary["technical_floor"] = peak_agreement_within_site(df,
+                                                            cell_line=cell_line,
+                                                            condition=condition,
+                                                            fdr_threshold=fdr_threshold,
+                                                            ffdr_cell_line=ffdr_cell_line,
+                                                            localization=localization,
+                                                            data_type=data_type,
+                                                            min_peak_separation=min_peak_separation,
+                                                            site_col=site_col,
+                                                            protein_col=protein_col,
+                                                            exclude_full=exclude_full,
+                                                            exclude_starve=exclude_starve,)
+
+    if verbose:
+        print()
+        print(f"  proteins with >= {min_sites} responsive sites : {summary['n_proteins_multi_site']:>6}")
+        print(f"  ...sites peak at DIFFERENT timepoints  : {summary['n_proteins_heterogeneous']:>6}"
+              f"  =  {summary['pct_of_multi_site']:.1f}%")
+        print(f"  as a share of all responsive proteins   : {summary['pct_of_all_responsive']:.1f}%"
+              f"  ({summary['n_proteins_heterogeneous']}/{summary['n_proteins_responsive']})")
+        if n_permutations:
+            print(f"  shuffled-peak null ({n_permutations}x)             : "
+                  f"{summary['null_pct_mean']:.1f}% +/- {summary['null_pct_sd']:.1f}%")
+        floor = summary["technical_floor"]
+        if floor["n_residues_multi_form"]:
+            print(f"  technical floor (same residue, {floor['n_residues_multi_form']} residues "
+                  f"seen as >1 peptide form): {floor['pct_disagree']:.1f}% disagree")
+    return per_protein, summary
+
+
+def plot_peak_heterogeneity(per_protein,
+                            summary,
+                            figsize=(15, 4.2,),
+                            save_path=None,
+                            ):
+    """
+    Three-panel figure for one `protein_peak_heterogeneity` run.
+
+    Left: how many responsive sites proteins carry, and how many of those proteins are
+    heterogeneous. Middle: observed heterogeneity against the permutation null, per
+    site-count bin — the null is the bar to beat, and observed sitting below it means the
+    sites are more synchronised than chance. Right: the distribution of peak timepoints over
+    all sites, which is what the null draws from.
+
+    Args:
+        per_protein: per-protein table from `protein_peak_heterogeneity`.
+        summary: summary dict from the same call.
+        figsize: figure size in inches.
+        save_path: output file path, or None to skip saving.
+
+    Returns:
+        The matplotlib Figure.
+
+    """
+    fig, axes = plt.subplots(1, 3, figsize=figsize,)
+    multi = per_protein.loc[per_protein["n_sites"] >= summary["min_sites"]]
+
+    counts = per_protein["n_sites"].clip(upper=11,).value_counts().sort_index()
+    labels = [str(int(i,),) if i < 11 else "11+" for i in counts.index]
+    axes[0].bar(labels, counts.to_numpy(), color="lightgrey", label="all responsive proteins",)
+    hetero = (multi.loc[multi["heterogeneous"] == True, "n_sites"]
+              .clip(upper=11,).value_counts().reindex(counts.index,).fillna(0,))
+    axes[0].bar(labels, hetero.to_numpy(), color="#2563eb", label="sites peak differently",)
+    axes[0].set_xlabel("responsive sites on the protein",)
+    axes[0].set_ylabel("proteins",)
+    axes[0].set_yscale("log",)
+    axes[0].set_title("Proteins by site count",)
+    axes[0].legend(fontsize=8,)
+
+    by_size = summary["by_size"]
+    x = np.arange(len(by_size,),)
+    axes[1].bar(x - 0.2, by_size["observed_pct"], width=0.4, color="#2563eb", label="observed",)
+    if "null_pct" in by_size.columns:
+        axes[1].bar(x + 0.2, by_size["null_pct"], width=0.4, color="lightgrey", label="shuffled null",)
+    floor = summary["technical_floor"]
+    if floor["n_residues_multi_form"]:
+        axes[1].axhline(floor["pct_disagree"], color="crimson", ls="--", lw=1.2,
+                        label=f"technical floor ({floor['pct_disagree']:.0f}%)",)
+    axes[1].set_xticks(x,)
+    axes[1].set_xticklabels(by_size.index.astype(str,),)
+    axes[1].set_xlabel("responsive sites on the protein",)
+    axes[1].set_ylabel("% of proteins with differing peaks",)
+    axes[1].set_ylim(0, 105,)
+    axes[1].set_title("Observed vs null",)
+    axes[1].legend(fontsize=8,)
+
+    peaks = summary["sites"]["peak"].value_counts().reindex(summary["timepoints"],).fillna(0,)
+    axes[2].bar(peaks.index.astype(str,), peaks.to_numpy(), color="#16a34a",)
+    axes[2].set_xlabel("peak timepoint (min)",)
+    axes[2].set_ylabel("responsive sites",)
+    axes[2].set_title("Where sites peak",)
+
+    fig.suptitle(f"{summary['cell_line']} / {summary['condition']} — "
+                 f"{summary['n_proteins_heterogeneous']}/{summary['n_proteins_multi_site']} "
+                 f"({summary['pct_of_multi_site']:.1f}%) of multi-site proteins have sites "
+                 f"peaking at different timepoints",
+                 fontsize=11,)
+    fig.tight_layout()
+    _save_figure(fig,
+                 save_path=save_path,)
+    return fig
+
+
+def compare_peak_heterogeneity(df,
+                               cell_lines,
+                               condition="EGF",
+                               ffdr_cell_line=None,
+                               **kwargs,
+                               ):
+    """
+    Run `protein_peak_heterogeneity` over several cell lines and tabulate the result.
+
+    Intended for hme1_diaPASEF, where the same sites are measured in eight cell lines. Pass
+    `ffdr_cell_line="ANYLINEC"` to hold the site set fixed across the lines, so the
+    comparison is about peak timing rather than about which line limma had power in.
+
+    Args:
+        df: DataFrame with the composite site key, limma omnibus columns and FC columns.
+        cell_lines: iterable of cell-line prefixes to run.
+        condition: condition token without underscores, e.g. "EGF".
+        ffdr_cell_line: cell line whose omnibus column defines significance for every run.
+            None (default) uses each line's own omnibus column, so the site sets differ.
+        **kwargs: forwarded to `protein_peak_heterogeneity` (fdr_threshold, localization,
+            min_sites, min_peak_separation, n_permutations, ...).
+
+    Returns:
+        Tuple (comparison, results): a DataFrame with one row per cell line, and a dict
+        mapping each cell line to its (per_protein, summary) tuple.
+
+    """
+    kwargs.setdefault("verbose", False,)
+    results = {}
+    rows = []
+    for cell_line in cell_lines:
+        per_protein, summary = protein_peak_heterogeneity(df,
+                                                          cell_line=cell_line,
+                                                          condition=condition,
+                                                          ffdr_cell_line=ffdr_cell_line,
+                                                          **kwargs,)
+        results[cell_line] = (per_protein, summary,)
+        rows.append({"cell_line": cell_line,
+                     "sites": summary["n_sites"],
+                     "proteins_responsive": summary["n_proteins_responsive"],
+                     "proteins_multi_site": summary["n_proteins_multi_site"],
+                     "proteins_heterogeneous": summary["n_proteins_heterogeneous"],
+                     "pct_of_multi_site": round(summary["pct_of_multi_site"], 1,),
+                     "pct_of_all_responsive": round(summary["pct_of_all_responsive"], 1,),
+                     "null_pct": round(summary.get("null_pct_mean", np.nan,), 1,),
+                     "technical_floor_pct": round(summary["technical_floor"]["pct_disagree"], 1,)
+                     if summary["technical_floor"]["n_residues_multi_form"] else np.nan,},)
+    return pd.DataFrame(rows,).set_index("cell_line",), results
+
+
+##############################################################################
+# Section 8: Protein-level (proteome) QC — run depth, abundance-dependent bias,
+# replicate correlation, technical axes in the PCA, expression of edited genes
+##############################################################################
+
+def _replicate_run_columns(df,
+                           cell_lines=None,
+                           conditions=None,
+                           data_type="raw:abs",
+                           ):
+    """
+    Select the per-run (replicate) columns of one data type, in table order.
+
+    Args:
+        df: DataFrame following the project naming convention.
+        cell_lines: list of cell-line prefixes; None takes every cell line found in the columns.
+        conditions: list of condition substrings, e.g. ["_EGF_"]; None takes every condition found.
+        data_type: data type of the replicate columns, e.g. "raw:abs" or "log2:abs".
+
+    Returns:
+        List of column names ending in a replicate suffix (_r1, _r2, ...).
+
+    """
+    parsed = [_parse_data_column(c) for c in df.columns]
+    found = [p for p in parsed if p is not None and p["data_type"] == data_type]
+    if cell_lines is None:
+        cell_lines = list(dict.fromkeys(p["cell_line"] for p in found))
+    if conditions is None:
+        conditions = [f"_{c}_" for c in dict.fromkeys(p["condition"] for p in found)]
+    cols = ColumnSpec.select(df,
+                             cell_lines=cell_lines,
+                             data_type=data_type,
+                             conditions=conditions,)
+    cols = [c for c in cols if _is_replicate_col(c)]
+    if not cols:
+        raise ValueError(f"No replicate columns found for data_type={data_type!r}.")
+    return cols
+
+
+def _log2_run_values(df,
+                     cols,
+                     data_type,
+                     ):
+    """
+    Return the selected run columns as log2 values, with zeros and negatives set to NaN.
+
+    Args:
+        df: DataFrame holding the columns.
+        cols: run columns to take.
+        data_type: their data type; values of a 'raw:' type are log2-transformed here, 'log2:'
+            values are used as they are.
+
+    Returns:
+        DataFrame (proteins x runs) of log2 values; missing stays NaN.
+
+    """
+    values = df[cols].astype(float)
+    if data_type.startswith("raw:"):
+        values = np.log2(values.where(values > 0))
+    return values.where(np.isfinite(values))
+
+
+def _run_annotation(cols,):
+    """
+    Parse run column names into a table of naming-convention fields.
+
+    Args:
+        cols: run column names, e.g. ["WT_raw:abs_EGF_full_r1", ...].
+
+    Returns:
+        DataFrame indexed by column name with cell_line, condition, timepoint, replicate and
+        group (cell_line_timepoint).
+
+    """
+    rows = [_parse_data_column(c) for c in cols]
+    table = pd.DataFrame(rows, index=list(cols),)[["cell_line", "condition", "timepoint", "replicate"]]
+    table["group"] = table["cell_line"] + "_" + table["timepoint"]
+    return table
+
+
+def run_depth_table(df,
+                    cell_lines=None,
+                    conditions=None,
+                    data_type="raw:abs",
+                    shallow_missing=600,
+                    ):
+    """
+    One row per run with its detection depth and intensity level.
+
+    In a label-free proteome every run is measured on its own, so a run that identified fewer
+    proteins ("shallow") is also measured worse on the ones it did identify. This table is the
+    run-level reference that the other functions of this section are read against.
+
+    `median_log2_common` is taken over the proteins detected in every selected run, so it
+    compares runs on the same proteins; `median_log2` (all detected proteins) rises artificially
+    in a shallow run because the faint proteins are the ones it loses.
+
+    Args:
+        df: DataFrame following the project naming convention.
+        cell_lines: list of cell-line prefixes; None takes all.
+        conditions: list of condition substrings, e.g. ["_EGF_"]; None takes all.
+        data_type: per-run data type, "raw:abs" (default) or "log2:abs".
+        shallow_missing: a run with more missing proteins than this is flagged as shallow.
+
+    Returns:
+        DataFrame indexed by run column: cell_line, condition, timepoint, replicate, group,
+        n_detected, n_missing, pct_missing, median_log2, median_log2_common, shallow.
+
+    """
+    cols = _replicate_run_columns(df,
+                                  cell_lines=cell_lines,
+                                  conditions=conditions,
+                                  data_type=data_type,)
+    values = _log2_run_values(df,
+                              cols,
+                              data_type,)
+    common = values.notna().all(axis=1)
+    table = _run_annotation(cols,)
+    table["n_detected"] = values.notna().sum().astype(int)
+    table["n_missing"] = values.isna().sum().astype(int)
+    table["pct_missing"] = 100.0 * table["n_missing"] / len(values)
+    table["median_log2"] = values.median()
+    table["median_log2_common"] = values[common].median()
+    table["shallow"] = table["n_missing"] > shallow_missing
+    return table
+
+
+def missingness_by_abundance(df,
+                             cell_lines=None,
+                             conditions=None,
+                             data_type="raw:abs",
+                             n_bins=5,
+                             figsize=(11, 4),
+                             title="Missing values by protein abundance",
+                             ):
+    """
+    Test whether missing values depend on abundance (missing-not-at-random).
+
+    Proteins are binned by their median log2 intensity over the runs that detected them. If
+    values were missing at random, every bin would have the same missing fraction. In MS data
+    the faint proteins are lost first, so a mean over detected runs overestimates them and any
+    imputation must not treat the gaps as random.
+
+    Args:
+        df: DataFrame following the project naming convention.
+        cell_lines: list of cell-line prefixes; None takes all.
+        conditions: list of condition substrings; None takes all.
+        data_type: per-run data type, "raw:abs" (default) or "log2:abs".
+        n_bins: number of abundance quantile bins.
+        figsize: (width, height) of the figure.
+        title: figure title.
+
+    Returns:
+        Tuple (bin_table, run_table, fig):
+            bin_table  one row per bin: abundance range, proteins, % missing (all runs).
+            run_table  runs x bins of % missing, so a shallow run shows where it loses proteins.
+            fig        left: % missing per bin; right: % missing per bin for every run.
+
+    """
+    cols = _replicate_run_columns(df,
+                                  cell_lines=cell_lines,
+                                  conditions=conditions,
+                                  data_type=data_type,)
+    values = _log2_run_values(df,
+                              cols,
+                              data_type,)
+    abundance = values.median(axis=1)
+    bins = pd.qcut(abundance, n_bins, labels=[f"Q{i + 1}" for i in range(n_bins)],)
+    missing = values.isna()
+    bin_table = pd.DataFrame({"abundance_min": abundance.groupby(bins, observed=True).min(),
+                              "abundance_max": abundance.groupby(bins, observed=True).max(),
+                              "proteins": abundance.groupby(bins, observed=True).size(),
+                              "pct_missing": 100.0 * missing.groupby(bins, observed=True).mean().mean(axis=1),})
+    run_table = 100.0 * missing.groupby(bins, observed=True).mean().T
+
+    fig, axes = plt.subplots(1, 2, figsize=figsize,)
+    axes[0].bar(bin_table.index.astype(str), bin_table["pct_missing"], color="steelblue",)
+    axes[0].set_xlabel("abundance bin (Q1 = faintest)")
+    axes[0].set_ylabel("% missing")
+    axes[0].set_title("all runs")
+    for _, row in run_table.iterrows():
+        axes[1].plot(run_table.columns.astype(str), row.to_numpy(), color="0.5", alpha=0.35, lw=0.8,)
+    axes[1].set_xlabel("abundance bin (Q1 = faintest)")
+    axes[1].set_ylabel("% missing")
+    axes[1].set_title("one line per run")
+    fig.suptitle(title)
+    fig.tight_layout()
+    return bin_table, run_table, fig
+
+
+def abundance_dependent_bias(df,
+                             cell_lines=None,
+                             conditions=None,
+                             data_type="raw:abs",
+                             n_bins=5,
+                             min_detected_frac=1.0,
+                             ):
+    """
+    Measure, per run, how its deviation from the consensus depends on protein abundance.
+
+    For each protein the reference is its median log2 intensity over all selected runs. Each run's
+    deviation from the reference is centred on the run's own median (that removes a plain
+    loading offset, which a normalisation would fix), then summarised per abundance bin. A good
+    run is flat. A run whose faint proteins read high and bright proteins read low is
+    "compressed": its dynamic range is squeezed, so no single scaling factor can correct it, and
+    fold changes computed with it are biased in an abundance-dependent way.
+
+    `compression` = bias of the brightest bin minus bias of the faintest bin (negative =
+    compressed). Estimated only on proteins detected in at least `min_detected_frac` of the runs;
+    with the default 1.0 every run is judged on the same proteins, which limits (but does not
+    remove) the contribution of left-censoring in shallow runs.
+
+    Args:
+        df: DataFrame following the project naming convention.
+        cell_lines: list of cell-line prefixes; None takes all.
+        conditions: list of condition substrings; None takes all.
+        data_type: per-run data type, "raw:abs" (default) or "log2:abs".
+        n_bins: number of abundance quantile bins.
+        min_detected_frac: fraction of runs a protein must be detected in to be used.
+
+    Returns:
+        Tuple (bias_table, summary):
+            bias_table  runs x bins of the median centred deviation (log2).
+            summary     one row per run: loading_offset (median deviation, log2), compression,
+                        iqr_deviation (spread of the centred deviation = noise), n_proteins.
+
+    """
+    cols = _replicate_run_columns(df,
+                                  cell_lines=cell_lines,
+                                  conditions=conditions,
+                                  data_type=data_type,)
+    values = _log2_run_values(df,
+                              cols,
+                              data_type,)
+    keep = values.notna().mean(axis=1) >= min_detected_frac
+    values = values[keep]
+    if len(values) < 10 * n_bins:
+        raise ValueError(f"abundance_dependent_bias: only {len(values)} proteins pass "
+                         f"min_detected_frac={min_detected_frac}.")
+    reference = values.median(axis=1)
+    deviation = values.sub(reference, axis=0)
+    loading = deviation.median()
+    centred = deviation - loading
+    bins = pd.qcut(reference, n_bins, labels=[f"Q{i + 1}" for i in range(n_bins)],)
+    bias_table = centred.groupby(bins, observed=True).median().T
+    summary = pd.DataFrame({"loading_offset": loading,
+                            "compression": bias_table.iloc[:, -1] - bias_table.iloc[:, 0],
+                            "iqr_deviation": centred.quantile(0.75) - centred.quantile(0.25),
+                            "n_proteins": int(len(values)),})
+    return bias_table, summary
+
+
+def plot_abundance_bias(bias_table,
+                        run_table,
+                        highlight=None,
+                        x_metric="n_missing",
+                        y_metric="compression",
+                        summary=None,
+                        figsize=(13, 4.5),
+                        title="Abundance-dependent bias per run",
+                        ):
+    """
+    Plot the abundance-dependent bias of every run, with the flagged runs highlighted.
+
+    Left: centred deviation per abundance bin, one line per run (grey), highlighted runs in
+    colour. Right: one run metric against another (default: compression against the number of
+    missing proteins), which shows whether the distortion follows run depth.
+
+    Args:
+        bias_table: first output of abundance_dependent_bias (runs x bins).
+        run_table: run_depth_table output (provides x_metric when it is a depth column).
+        highlight: list of run columns to colour and label; None highlights none.
+        x_metric: column of run_table or summary for the x axis of the right panel.
+        y_metric: column of summary or run_table for the y axis of the right panel.
+        summary: second output of abundance_dependent_bias.
+        figsize: (width, height) of the figure.
+        title: figure title.
+
+    Returns:
+        matplotlib Figure.
+
+    """
+    highlight = list(highlight or [])
+    metrics = run_table.join(summary, how="left",) if summary is not None else run_table
+    fig, axes = plt.subplots(1, 2, figsize=figsize,)
+    x_bins = bias_table.columns.astype(str)
+    for run, row in bias_table.iterrows():
+        if run in highlight:
+            continue
+        axes[0].plot(x_bins, row.to_numpy(), color="0.6", alpha=0.35, lw=0.8,)
+    colours = plt.cm.tab10(np.linspace(0, 1, max(len(highlight), 1)))
+    for colour, run in zip(colours, highlight):
+        if run in bias_table.index:
+            axes[0].plot(x_bins, bias_table.loc[run].to_numpy(), color=colour, lw=1.8,
+                         label=re.sub(r"_(?:raw|log2):[a-z]+_", " ", run),)
+    axes[0].axhline(0, color="black", lw=0.6, ls="--",)
+    axes[0].set_xlabel("abundance bin (Q1 = faintest)")
+    axes[0].set_ylabel("centred deviation from consensus (log2)")
+    if highlight:
+        axes[0].legend(fontsize=7, frameon=False,)
+
+    axes[1].scatter(metrics[x_metric], metrics[y_metric], s=22, color="steelblue", alpha=0.8,)
+    for run in highlight:
+        if run in metrics.index:
+            axes[1].annotate(re.sub(r"_(?:raw|log2):[a-z]+_", " ", run),
+                             (metrics.at[run, x_metric], metrics.at[run, y_metric]),
+                             fontsize=6, xytext=(3, 3), textcoords="offset points",)
+    axes[1].axhline(0, color="black", lw=0.6, ls="--",)
+    axes[1].set_xlabel(x_metric)
+    axes[1].set_ylabel(y_metric)
+    rho = metrics[[x_metric, y_metric]].corr(method="spearman").iloc[0, 1]
+    axes[1].set_title(f"Spearman rho = {rho:.2f}")
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+
+
+def replicate_correlation_summary(df,
+                                  cell_lines=None,
+                                  conditions=None,
+                                  data_type="raw:abs",
+                                  method="pearson",
+                                  center=True,
+                                  ):
+    """
+    Per run: how well it correlates with its own replicates, its own cell line and everything else.
+
+    Raw intensities of any two proteome runs correlate at ~0.99 because protein abundance spans
+    orders of magnitude, so plain correlations cannot single out a bad run. With center=True each
+    protein is first centred on its mean over the selected runs, and the correlation is computed
+    on what is left: the run-to-run differences. Computed on proteins detected in every run.
+
+    `nearest_cell_line` is the cell line whose runs (excluding the run itself) correlate best
+    with the run on average. Clonal lines usually carry their own proteome signature, so a run
+    whose nearest line is not its own is a candidate sample swap or label error — unless the
+    two lines are expected to be alike (e.g. two clones of the same edit), or the run is shallow:
+    shallow runs share the same technical distortion and tend to correlate with each other.
+
+    Args:
+        df: DataFrame following the project naming convention.
+        cell_lines: list of cell-line prefixes; None takes all.
+        conditions: list of condition substrings; None takes all.
+        data_type: per-run data type, "raw:abs" (default) or "log2:abs".
+        method: "pearson" or "spearman".
+        center: centre every protein on its mean over the runs before correlating.
+
+    Returns:
+        Tuple (summary, corr):
+            summary  one row per run: r_replicates (mean over the other replicates of the same
+                     cell line x timepoint), r_cell_line (other runs of the same line, other
+                     timepoints), r_other_lines, nearest_cell_line, own_line_is_nearest,
+                     z_replicates (robust z of r_replicates over all runs; strongly negative =
+                     the run disagrees with its replicates).
+            corr     runs x runs correlation matrix.
+
+    """
+    cols = _replicate_run_columns(df,
+                                  cell_lines=cell_lines,
+                                  conditions=conditions,
+                                  data_type=data_type,)
+    values = _log2_run_values(df,
+                              cols,
+                              data_type,).dropna()
+    if center:
+        values = values.sub(values.mean(axis=1), axis=0)
+    corr = values.corr(method=method)
+    annotation = _run_annotation(cols,)
+    rows = []
+    for run in cols:
+        others = annotation.drop(index=run)
+        same_group = others.index[others["group"] == annotation.at[run, "group"]]
+        same_line = others.index[(others["cell_line"] == annotation.at[run, "cell_line"])
+                                 & (others["group"] != annotation.at[run, "group"])]
+        other_lines = others.index[others["cell_line"] != annotation.at[run, "cell_line"]]
+        by_line = corr.loc[run, others.index].groupby(others["cell_line"]).mean()
+        rows.append({"run": run,
+                     "r_replicates": corr.loc[run, same_group].mean() if len(same_group) else np.nan,
+                     "r_cell_line": corr.loc[run, same_line].mean() if len(same_line) else np.nan,
+                     "r_other_lines": corr.loc[run, other_lines].mean() if len(other_lines) else np.nan,
+                     "nearest_cell_line": by_line.idxmax(),})
+    summary = annotation.join(pd.DataFrame(rows).set_index("run"))
+    summary["own_line_is_nearest"] = summary["nearest_cell_line"] == summary["cell_line"]
+    centre = summary["r_replicates"].median()
+    scale = 1.4826 * (summary["r_replicates"] - centre).abs().median()
+    summary["z_replicates"] = (summary["r_replicates"] - centre) / scale if scale > 0 else np.nan
+    summary.attrs["n_proteins"] = int(len(values))
+    return summary, corr
+
+
+def pc_run_association(pca_df,
+                       run_table,
+                       n_pcs=5,
+                       numeric=("n_missing", "median_log2_common",),
+                       categorical=("cell_line", "timepoint", "replicate",),
+                       ):
+    """
+    Say what each principal component follows: run depth, intensity, cell line, timepoint or replicate.
+
+    Numeric run properties are scored with the Spearman correlation to the PC scores; categorical
+    ones with eta squared, the share of the PC's variance explained by the groups (0..1). A
+    leading PC that follows n_missing more than cell line or timepoint is a technical axis.
+
+    Args:
+        pca_df: third output of pca_plot_interactive (columns 'sample' and PC1, PC2, ...).
+        run_table: run_depth_table output; runs are matched on cell line, condition, timepoint and
+            replicate, so its data type does not have to match the PCA's.
+        n_pcs: number of leading PCs to score.
+        numeric: run_table columns scored with Spearman's rho.
+        categorical: run_table columns scored with eta squared.
+
+    Returns:
+        DataFrame, one row per PC with 'rho_<numeric>' and 'eta2_<categorical>' columns
+        (explained variance is not included; take it from the PCA).
+
+    """
+    def _run_key(col):
+        fields = _parse_data_column(col,)
+        return None if fields is None else "|".join((fields["cell_line"], fields["condition"],
+                                                     fields["timepoint"], fields["replicate"],))
+
+    # match runs on their naming fields, so a log2:abs PCA can be read against a raw:abs run table
+    scores = pca_df.set_index(pca_df["sample"].map(_run_key))
+    pcs = [c for c in scores.columns if re.fullmatch(r"PC\d+", str(c))][:n_pcs]
+    properties = run_table[list(numeric) + list(categorical)].copy()
+    properties.index = properties.index.map(_run_key)
+    merged = scores[pcs].join(properties, how="inner",)
+    if merged.empty:
+        raise ValueError("pc_run_association: no run of pca_df is in run_table.")
+    rows = {}
+    for pc in pcs:
+        values = merged[pc].astype(float)
+        row = {}
+        for name in numeric:
+            row[f"rho_{name}"] = values.corr(merged[name].astype(float), method="spearman",)
+        total = float(((values - values.mean()) ** 2).sum())
+        for name in categorical:
+            group_mean = values.groupby(merged[name]).transform("mean")
+            row[f"eta2_{name}"] = float(((group_mean - values.mean()) ** 2).sum()) / total if total > 0 else np.nan
+        rows[pc] = row
+    return pd.DataFrame(rows).T
+
+
+def protein_level_by_line(df,
+                          proteins,
+                          reference_line="WT",
+                          cell_lines=None,
+                          conditions=None,
+                          data_type="log2:abs",
+                          key="protein_name",
+                          ):
+    """
+    Mean abundance of selected proteins in every cell line, relative to a reference line.
+
+    Used to check the edited genes of the mutant lines: each value is the mean log2 intensity
+    of the protein over all runs of a line (every timepoint pooled; proteome changes within 90
+    min are small) minus the same mean in the reference line. Read the diagonal (each edited
+    protein in its own line) against the rest of its row: a knock-in that changes expression or
+    stability, or a line that lost the protein, stands out there.
+
+    Args:
+        df: DataFrame following the project naming convention.
+        proteins: protein names to report, e.g. ["EGFR", "BRAF"].
+        reference_line: cell line the differences are taken against.
+        cell_lines: list of cell-line prefixes; None takes all.
+        conditions: list of condition substrings; None takes all.
+        data_type: per-run data type, "log2:abs" (default) or "raw:abs".
+        key: column holding the protein names.
+
+    Returns:
+        Tuple (delta, detected):
+            delta     proteins x cell lines, mean log2 minus the reference line's mean.
+            detected  proteins x cell lines, number of runs that detected the protein.
+
+    """
+    cols = _replicate_run_columns(df,
+                                  cell_lines=cell_lines,
+                                  conditions=conditions,
+                                  data_type=data_type,)
+    values = _log2_run_values(df,
+                              cols,
+                              data_type,)
+    values.index = df[key].astype(str).to_numpy()
+    present = [p for p in proteins if p in values.index]
+    missing = [p for p in proteins if p not in values.index]
+    if missing:
+        print(f"protein_level_by_line: not in the table: {missing}")
+    lines = _run_annotation(cols,)["cell_line"]
+    sub = values.loc[present]
+    means = sub.T.groupby(lines).mean().T
+    detected = sub.notna().T.groupby(lines).sum().T
+    order = list(dict.fromkeys(lines))
+    delta = means[order].sub(means[reference_line], axis=0)
+    return delta, detected[order]
+
+
+def limma_contrast_depth(df,
+                         run_table,
+                         reference_line="WT",
+                         control="starve",
+                         condition="EGF",
+                         fdr=0.05,
+                         ):
+    """
+    One row per limma contrast with its number of hits and the depth of the runs behind it.
+
+    In a label-free dataset whose runs differ in depth, a contrast can produce many "hits" only
+    because one of its two groups is made of shallow, distorted runs. This table puts each
+    contrast's hit count next to the quality of the runs it compares, so that can be checked
+    directly. Two families are recognised, as written by limma_for_pvalues_proteomics.rmd:
+      - timepoint vs control:  {line}_log2:FDR_{condition}_{tp}       compares {line}_{tp} with {line}_{control}
+      - line vs reference:     {line}_log2:FDRvsWT_{condition}_{tp}   compares {line}_{tp} with {reference}_{tp}
+
+    Args:
+        df: table with the merged limma columns.
+        run_table: run_depth_table output (one row per run with group, n_missing, shallow).
+        reference_line: reference cell line of the vs-reference family.
+        control: control timepoint of the vs-control family.
+        condition: treatment field of the limma columns, e.g. "EGF".
+        fdr: FDR threshold for the hit count.
+
+    Returns:
+        DataFrame, one row per contrast: family, cell_line, timepoint, contrast, n_tested,
+        n_hits, runs (runs in the two groups), shallow_runs (of those, flagged shallow),
+        mean_missing (mean missing proteins of those runs), max_missing.
+
+    """
+    pattern = re.compile(rf"^(?P<line>[^_]+)_log2:FDR(?P<tag>vs[A-Za-z0-9]+)?_{condition}_(?P<tp>[^_]+)$")
+    rows = []
+    for col in df.columns:
+        match = pattern.match(col)
+        if match is None or match["tp"] == "omnibus":
+            continue
+        line, tp, tag = match["line"], match["tp"], match["tag"]
+        if tag:
+            family, groups = "vs reference", [f"{line}_{tp}", f"{reference_line}_{tp}"]
+        else:
+            family, groups = "vs control", [f"{line}_{tp}", f"{line}_{control}"]
+        runs = run_table[run_table["group"].isin(groups)]
+        rows.append({"family": family,
+                     "cell_line": line,
+                     "timepoint": tp,
+                     "contrast": f"{groups[0]} - {groups[1]}",
+                     "n_tested": int(df[col].notna().sum()),
+                     "n_hits": int((df[col] < fdr).sum()),
+                     "runs": int(len(runs)),
+                     "shallow_runs": int(runs["shallow"].sum()),
+                     "mean_missing": float(runs["n_missing"].mean()),
+                     "max_missing": int(runs["n_missing"].max()),})
+    return pd.DataFrame(rows)
+
+
+def plot_contrast_depth(table,
+                        x="max_missing",
+                        log_y=True,
+                        figsize=(950, 550),
+                        title="limma hits vs depth of the runs compared",
+                        ):
+    """
+    Interactive scatter of limma hits per contrast against the depth of the runs it compares.
+
+    One point per contrast, coloured by family; hover shows the contrast and its run counts, and
+    clicking a legend entry hides or shows a family. If the hit count rises with the depth
+    metric, the hits are driven by run quality rather than biology.
+
+    Args:
+        table: limma_contrast_depth output.
+        x: column for the x axis, e.g. "max_missing", "mean_missing" or "shallow_runs".
+        log_y: plot hits on a log axis (hits + 1).
+        figsize: (width, height) in pixels.
+        title: figure title.
+
+    Returns:
+        plotly Figure.
+
+    """
+    plot_table = table.assign(hits_plus_1=table["n_hits"] + 1)
+    rho = table[[x, "n_hits"]].corr(method="spearman").iloc[0, 1]
+    fig = px.scatter(plot_table,
+                     x=x,
+                     y="hits_plus_1" if log_y else "n_hits",
+                     color="family",
+                     symbol="timepoint",
+                     hover_name="contrast",
+                     hover_data={"n_hits": True, "n_tested": True, "shallow_runs": True,
+                                 "mean_missing": ":.0f", "max_missing": True, "hits_plus_1": False,},
+                     log_y=log_y,
+                     title=f"{title}  (Spearman rho = {rho:.2f})",
+                     width=figsize[0],
+                     height=figsize[1],)
+    fig.update_traces(marker=dict(size=11, line=dict(width=1, color="DarkSlateGrey")))
+    fig.update_layout(plot_bgcolor="white",
+                      yaxis_title="proteins at FDR < 0.05 (+1)" if log_y else "proteins at FDR < 0.05",)
+    return fig
+
+
+def pvalue_histograms(df,
+                      pvalue_columns,
+                      ncols=6,
+                      bins=40,
+                      panel_size=(2.6, 2.0),
+                      title="limma p-value distributions",
+                      ):
+    """
+    One p-value histogram per test, the standard calibration check for a differential analysis.
+
+    A well-behaved test gives a flat histogram (the null proteins) with a peak at 0 (the true
+    changes). A hump in the middle or a peak near 1 points at a model that does not fit
+    (wrong variance, unmodelled structure); a large peak at 0 in a contrast where little should
+    change points at a technical difference between the two groups. Untested proteins (NaN) are
+    left out; the panel title gives the number tested.
+
+    Args:
+        df: table with the p-value columns.
+        pvalue_columns: columns to plot, in panel order.
+        ncols: panels per row.
+        bins: histogram bins on [0, 1].
+        panel_size: (width, height) of one panel in inches.
+        title: figure title.
+
+    Returns:
+        matplotlib Figure.
+
+    """
+    nrows = int(np.ceil(len(pvalue_columns) / ncols))
+    fig, axes = plt.subplots(nrows,
+                             ncols,
+                             figsize=(panel_size[0] * ncols, panel_size[1] * nrows),
+                             squeeze=False,
+                             sharex=True,)
+    for ax, col in zip(axes.ravel(), pvalue_columns):
+        values = df[col].dropna()
+        ax.hist(values, bins=bins, range=(0, 1), color="steelblue",)
+        ax.axhline(len(values) / bins, color="black", lw=0.6, ls="--",)
+        label = re.sub(r"_log2:[A-Za-z]+_EGF_", " ", col)
+        ax.set_title(f"{label} (n={len(values)})", fontsize=7)
+        ax.tick_params(labelsize=6)
+    for ax in axes.ravel()[len(pvalue_columns):]:
+        ax.axis("off")
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+
+
+def shared_error_pattern(df,
+                         run_table,
+                         cell_lines=None,
+                         conditions=None,
+                         data_type="raw:abs",
+                         good_max_missing=250,
+                         bad_min_missing=600,
+                         ):
+    """
+    Test whether degraded runs carry a common error pattern, whatever sample was in the vial.
+
+    For every run, its deviation from the mean of the good runs of the SAME cell line (the run
+    itself excluded) is computed protein by protein, on the proteins detected in every run. Within
+    90 min the proteome barely changes, so for a good run this deviation is mostly random noise.
+    The deviations are then correlated between runs of DIFFERENT cell lines, so that real
+    differences between lines cannot contribute:
+
+      - good vs good ~ 0: random noise is not shared.
+      - bad vs bad clearly > 0: degraded runs distort the same proteins in the same direction.
+        This is a property of the acquisition, not of the sample.
+
+    Why it matters: if a group contains two degraded runs, they agree with each other because they
+    share this pattern. limma then sees two replicates that move together and calls the change
+    significant, so the error looks like a reproducible difference in protein level.
+
+    Args:
+        df: DataFrame following the project naming convention.
+        run_table: run_depth_table output for the same runs (gives n_missing per run).
+        cell_lines: list of cell-line prefixes; None takes all.
+        conditions: list of condition substrings; None takes all.
+        data_type: per-run data type, "raw:abs" (default) or "log2:abs".
+        good_max_missing: runs with at most this many missing proteins are "good", and only they
+            form the reference of their cell line.
+        bad_min_missing: runs with more missing proteins than this are "bad"; the rest are "mild".
+
+    Returns:
+        Tuple (pairs, per_run, corr):
+            pairs    one row per tier pair (bad-bad, bad-mild, ...): n_pairs, mean_r, median_r,
+                     over pairs of runs from different cell lines.
+            per_run  one row per run: cell_line, n_missing, tier, n_reference_runs, r_with_bad
+                     and r_with_good (mean correlation of its deviation with the bad / good runs
+                     of the other cell lines). A high r_with_bad = the run carries the
+                     degradation pattern.
+            corr     runs x runs correlation matrix of the deviations.
+
+    """
+    cols = _replicate_run_columns(df,
+                                  cell_lines=cell_lines,
+                                  conditions=conditions,
+                                  data_type=data_type,)
+    values = _log2_run_values(df,
+                              cols,
+                              data_type,).dropna()
+    missing = run_table["n_missing"].reindex(cols)
+    if missing.isna().any():
+        raise ValueError("shared_error_pattern: run_table does not cover every selected run.")
+    annotation = _run_annotation(cols,)
+    tier = pd.Series(np.where(missing <= good_max_missing, "good",
+                              np.where(missing > bad_min_missing, "bad", "mild")),
+                     index=cols,)
+
+    deviations, n_reference = {}, {}
+    for run in cols:
+        reference = [r for r in cols
+                     if r != run and annotation.at[r, "cell_line"] == annotation.at[run, "cell_line"]
+                     and tier[r] == "good"]
+        n_reference[run] = len(reference)
+        if reference:
+            deviations[run] = values[run] - values[reference].mean(axis=1)
+    deviation = pd.DataFrame(deviations)
+    corr = deviation.corr()
+
+    line = annotation["cell_line"]
+    order = ["bad", "mild", "good"]
+    rows = []
+    for i, tier_a in enumerate(order):
+        for tier_b in order[i:]:
+            vals = [corr.at[a, b] for a in corr.index for b in corr.columns
+                    if a < b and line[a] != line[b]
+                    and {tier[a], tier[b]} == {tier_a, tier_b}]
+            if vals:
+                rows.append({"pair": f"{tier_a} - {tier_b}",
+                             "n_pairs": len(vals),
+                             "mean_r": float(np.mean(vals)),
+                             "median_r": float(np.median(vals)),})
+    pairs = pd.DataFrame(rows).set_index("pair")
+
+    per_run = pd.DataFrame({"cell_line": line,
+                            "n_missing": missing,
+                            "tier": tier,
+                            "n_reference_runs": pd.Series(n_reference),})
+    for label in ("bad", "good"):
+        per_run[f"r_with_{label}"] = [
+            corr.loc[run, [r for r in corr.columns if tier[r] == label and line[r] != line[run]]].mean()
+            if run in corr.index else np.nan
+            for run in cols]
+    per_run.attrs["n_proteins"] = int(len(deviation))
+    return pairs, per_run, corr
+
+
+def plot_shared_error_heatmap(corr,
+                              per_run,
+                              figsize=(13, 11),
+                              title="Correlation of run deviations (ordered: bad → mild → good, then by missing proteins)",
+                              ):
+    """
+    Heatmap of the shared_error_pattern correlation matrix, runs ordered by quality.
+
+    With the bad runs first, a block of positive correlation in the top-left corner is the shared
+    degradation pattern. The good runs in the bottom-right should look like noise around 0. Pairs
+    from the same cell line are not masked, so the diagonal blocks of each line also carry real
+    line-specific structure; read the block pattern, not single cells.
+
+    Args:
+        corr: third output of shared_error_pattern.
+        per_run: second output of shared_error_pattern.
+        figsize: (width, height) of the figure.
+        title: figure title.
+
+    Returns:
+        matplotlib Figure.
+
+    """
+    rank = {"bad": 0, "mild": 1, "good": 2}
+    order = (per_run.loc[corr.index]
+             .assign(rank=lambda t: t["tier"].map(rank))
+             .sort_values(["rank", "n_missing"], ascending=[True, False])
+             .index)
+    matrix = corr.loc[order, order]
+    labels = [f"{re.sub(r'_(?:raw|log2):[a-z]+_EGF_', ' ', run)} [{per_run.at[run, 'tier']}]" for run in order]
+    fig, ax = plt.subplots(figsize=figsize,)
+    sns.heatmap(matrix, cmap="RdBu_r", center=0, vmin=-1, vmax=1, ax=ax,
+                xticklabels=labels, yticklabels=labels,
+                cbar_kws={"label": "correlation of deviations"},)
+    boundaries = np.cumsum([int((per_run.loc[order, "tier"] == t).sum()) for t in ("bad", "mild")])
+    for b in boundaries:
+        ax.axhline(b, color="black", lw=1.2)
+        ax.axvline(b, color="black", lw=1.2)
+    ax.tick_params(labelsize=5)
+    ax.set_title(title, fontsize=10)
+    fig.tight_layout()
     return fig

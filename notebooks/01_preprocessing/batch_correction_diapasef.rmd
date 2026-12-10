@@ -151,8 +151,8 @@ PROJECT_ROOT <- find_project_root()
 # Input 1: the filtered single-site diaPASEF abundance matrix. Deliberately the
 #          UNNORMALISED `_None` variant — do not swap it for `_Norm`.
 ABUNDANCE_FILE <- file.path(PROJECT_ROOT, "Experiment", "hme1_diaPASEF", "Data", "Processed",
-                            "20260821_peptide_MS2quant_None_renamed.tsv")
-
+                            "20261008_peptide_MS2quant_Norm_renamed.tsv") # 20261007_peptide_MS2quant_Norm_renamed  // 20260821_peptide_MS2quant_None_renamed
+ # 20261008_peptide_MS2quant_None_renamed
 # Input 2: the sample sheet, one row per injection.
 SAMPLE_SHEET_FILE <- file.path(PROJECT_ROOT, "Experiment", "hme1_diaPASEF", "Data",
                                "batch_info.tsv")

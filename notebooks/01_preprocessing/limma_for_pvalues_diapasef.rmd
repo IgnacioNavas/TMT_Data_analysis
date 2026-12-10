@@ -213,7 +213,8 @@ USE_SAMPLE <- FALSE
 SAMPLE_FILE <- file.path(PROJECT_ROOT, "data",
                          "20260818_peptide_MS2quant_None_transformed_nolimma_sample.tsv")
 FULL_FILE   <- file.path(PROJECT_ROOT, "Experiment", "hme1_diaPASEF", "Data", "Processed",
-                         "20260824_peptide_MS2quant_None_renamed_batchcorrected_linear_transformed.tsv")
+                         # "20261008_peptide_MS2quant_Norm_renamed_batchcorrected_linear_transformed.tsv")
+                         "20261008_peptide_MS2quant_Norm_renamed_transformed_noBatchCorr.tsv")
 
 INPUT_FILE  <- if (USE_SAMPLE) SAMPLE_FILE else FULL_FILE
 DATASET_NAME <- "hme1_diaPASEF"

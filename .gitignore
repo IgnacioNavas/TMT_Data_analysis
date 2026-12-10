@@ -1,26 +1,77 @@
 ############################
-# Ignore folders
+# NOTE
 ############################
-./claude
-./Claude_promts
-./Experiment/*
-./External_Data/*
-./notebooks/*/Results/*
-./PhosX
-#./scripts
-Server/Server_results
-#./src
-./Old
+# Patterns here must NOT start with "./" — git does not match that form, and every rule in the
+# previous version of this file was silently inert as a result (verified with `git check-ignore`).
+# A trailing "/" means "directory"; a leading "/" anchors to the repo root.
 
 ############################
-# Ignore files
+# Data — never commit
 ############################
+# Raw and processed experiment data
+/Experiment/
+# Reference annotation tables and external datasets
+/External_Data/
+# Truncated development samples
+/data/
+# PhosX working directory (seqrnk inputs, outputs)
+/PhosX/
+# Returned server clustering runs
+/Server/Server_results/
 
-claudeignore
-CLAUDE.md
-Claude_promts/claude_history.txt
+# Data and results generated inside notebooks/
+notebooks/**/Results/
+notebooks/**/Data_corrected/
+notebooks/**/Data_clustered/
+notebooks/**/Data_fitted/
+notebooks/07_dynamics_RPCST/diapasef_inputs/
+notebooks/07_dynamics_RPCST/diapasef_runs/
+
+# Data file types, wherever they appear
+*.tsv
+*.csv
+*.xlsx
+*.xls
+*.parquet
+*.pkl
+*.h5ad
+*.npy
+*.npz
+*.feather
+*.mzML
+*.raw
+
+# Generated network figures and graph exports in 07_dynamics_RPCST
+notebooks/07_dynamics_RPCST/*.dot
+notebooks/07_dynamics_RPCST/*.svg
+notebooks/07_dynamics_RPCST/*.png
+
+############################
+# Folders
+############################
+/.claude/
+/Claude_promts/
+/Old/
+
+############################
+# Files
+############################
+.claudeignore
 environment_202602.yml
 Experiment/General_result/Global_report.md
 Old/top_kinase_histogram.png
-Research_exchange_Ignacio_Navas_Camacho.md
-.gitignore
+Claude_promts/claude_history.txt
+
+############################
+# Python / editor / OS
+############################
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.DS_Store
+/.idea/rAvailablePackageCache.xml
+/.idea/rGraphicsSettings.xml
+/.idea/rMarkdownGraphicsSettings.xml
+/.idea/rSettings.xml
+/.idea/rpackages.xml
+*.nb.html

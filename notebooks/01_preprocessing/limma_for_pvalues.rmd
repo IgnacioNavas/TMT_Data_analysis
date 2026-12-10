@@ -92,17 +92,17 @@ all sites at EGF 5 min). It biases the *point estimate*, not just the variance.
 `NORMALIZE` is left as a parameter so median-centring or quantile normalisation can be switched
 on later without touching any of the analysis code.
 
-**Update 2026-09-15 — channel-offset corrected inputs.** The two `hme1_2_chcorr_*` runs read tables
-in which the per-channel loading error was removed *before* the transformations, by
-`correct_channel_offsets()` (`src/transformations.py`; checked on the full table in
-`notebooks/02_qc/TMT_channel_offsets.ipynb`). Keep `NORMALIZE <- "none"` for them — the
-correction is already in the data, and a median normalisation on top would undo the choice the two
-variants exist to compare:
+**Update 2026-09-15 — channel-offset corrected inputs.** The `chcorr_*` tables of hme1_2 have
+the per-channel loading error removed *before* the transformations, by `correct_channel_offsets()`
+(`src/transformations.py`; checked on the full table in `notebooks/02_qc/TMT_channel_offsets.ipynb`).
+To fit one, swap the `hme1_2` file name in `DATASET_FILES` (the alternatives are listed there as
+comments) — nothing else changes. Keep `NORMALIZE <- "none"` for them: the correction is already in
+the data, and a median normalisation on top would undo the choice the two variants exist to compare:
 
-| run | what was removed | assumption |
+| file | what was removed | assumption |
 |---|---|---|
-| `hme1_2_chcorr_random` | the plex-to-plex scatter of each channel's offset vs starve (up to ±0.23 log2) | none about biology — replicates of the same condition × timepoint share their median |
-| `hme1_2_chcorr_total` | the whole offset vs starve, systematic part included | most sites do not change (the systematic shift is loading, not a global increase) |
+| `20260915_..._chcorr_random_...` | the plex-to-plex scatter of each channel's offset vs starve (up to ±0.23 log2) | none about biology — replicates of the same condition × timepoint share their median |
+| `20260915_..._chcorr_total_...` | the whole offset vs starve, systematic part included | most sites do not change (the systematic shift is loading, not a global increase) |
 
 A result that holds in both runs does not depend on the unresolved systematic shift; one that flips
 has to wait for the loading control (non-phospho peptides from the FGCZ PSM table).
@@ -153,28 +153,28 @@ DATA_DIR     <- file.path(PROJECT_ROOT, "Experiment")
 # built from the dataset key, so nothing in this notebook holds an absolute path.
 PROCESSED_SUBDIR <- file.path("Data", "Processed")
 
-DATASET_FILES <- list(hek_1  = "20260807_HEK293T_log2_processed.tsv",
-                      hme1_1 = "20260807_hTERT_HEM1_1_log2_processed.tsv",
-                      hme1_2 = "20260807_hTERT_HEM1_2_log2_processed.tsv",
-                      # 2026-09-15: channel-offset corrected hme1_2 (TMT_dataset_preprocessing.ipynb,
-                      # section "Channel-offset correction"). random = plex-to-plex scatter removed,
-                      # systematic shift kept; total = whole offset vs starve removed (sensitivity run).
-                      hme1_2_chcorr_random = "20260915_hTERT_HEM1_2_chcorr_random_log2_processed.tsv",
-                      hme1_2_chcorr_total  = "20260915_hTERT_HEM1_2_chcorr_total_log2_processed.tsv")
+# ── Input files — the only lines to edit ─────────────────────────────────────────────────
+# One processed file per dataset key; the folder is built from the key
+# (Experiment/{key}/Data/Processed/), so only the file name goes here. To try another file of a
+# dataset, swap its name (keep the alternatives as comments). The output is named after the
+# input's stem, so different inputs never overwrite each other's limma table.
+DATASET_FILES <- list(# hek_1  = "20260107_HEK293T_log2_processed_not_corrected.tsv",
+                      # hme1_1 = "20261007_hTERT_HEM1_1_log2_processed_not_corrected.tsv",
+                      # hme1_2 = "20261007_hTERT_HEM1_2_log2_processed_not_corrected.tsv",
+                      # hme1_2 = "20261007_hTERT_HEM1_2_chcorr_random_log2_processed.tsv")
+                      # hme1_2 = "20261007_hTERT_HEM1_2_chcorr_total_log2_processed.tsv")
+                      # hme1_2 alternatives — channel-offset corrected (TMT_dataset_preprocessing.ipynb,
+                      # section "Channel-offset correction"):
+                      # hme1_2 = "20260915_hTERT_HEM1_2_chcorr_random_log2_processed.tsv"   # random part removed
+                      # hme1_2 = "20260915_hTERT_HEM1_2_chcorr_total_log2_processed.tsv"    # whole offset removed
 
-# A run label is also its Experiment/ folder, unless it is listed here (several runs of one dataset).
-DATASET_FOLDERS <- c(hme1_2_chcorr_random = "hme1_2",
-                     hme1_2_chcorr_total  = "hme1_2")
-
-# Which runs to fit now. The three 20260807 runs are already on disk; re-fitting them is harmless
-# but slow, so by default only the two corrected hme1_2 tables are fitted.
-RUN_DATASETS <- c("hme1_2_chcorr_random", "hme1_2_chcorr_total")
+# Which datasets to fit now (keys of DATASET_FILES).
+RUN_DATASETS <- c("hme1_2")
 
 DATA_FILES <- vapply(RUN_DATASETS,
                      function(dataset_name) {
-                       folder <- if (dataset_name %in% names(DATASET_FOLDERS)) DATASET_FOLDERS[[dataset_name]] else dataset_name
                        file.path(DATA_DIR,
-                                 folder,
+                                 dataset_name,
                                  PROCESSED_SUBDIR,
                                  DATASET_FILES[[dataset_name]])
                      },
